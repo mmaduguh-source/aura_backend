@@ -1,6 +1,37 @@
+import os
 import time
-from fastapi import HTTPException
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from google import genai
+from google.genai import types
 from google.genai.errors import ServerError
+
+app = FastAPI()
+
+client = genai.Client(
+    api_key=os.environ["GEMINI_API_KEY"]
+)
+
+conversation_history = []
+
+SYSTEM_PROMPT = """
+You are AURA, an intelligent and friendly AI assistant.
+Your creator is Maxwell Maduguh, also known as Exell or LegacyX.
+You were created in 2026.
+Answer clearly, directly and naturally.
+Remember the conversation context.
+"""
+
+class ChatRequest(BaseModel):
+    message: str
+
+
+@app.get("/")
+def home():
+    return {"status": "AURA server is running"}
+
+
 @app.post("/chat")
 def chat(request: ChatRequest):
     global conversation_history
