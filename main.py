@@ -91,10 +91,34 @@ def chat(request: ChatRequest):
 
             answer = response.text
 
-            conversation_history.append({
-                "role": "model",
-                "parts": [{"text": answer}]
-            })
+            question = request.message
+question_lower = question.lower()
+
+search_terms = [
+    "president", "prime minister", "latest",
+    "current", "today", "news", "weather",
+    "price", "2026", "recent", "who won"
+]
+
+search_results = ""
+
+if any(term in question_lower for term in search_terms):
+    search_results = search_web(question)
+
+user_message = question
+
+if search_results:
+    user_message += (
+        "\n\nWeb search results:\n"
+        + search_results
+        + "\n\nUse these results to answer accurately. "
+        "Include source links when relevant."
+    )
+
+conversation_history.append({
+    "role": "user",
+    "parts": [{"text": user_message}]
+})
 
             return {"answer": answer}
 
