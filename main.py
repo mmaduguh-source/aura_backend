@@ -23,6 +23,40 @@ You were created in 2026.
 Answer clearly, directly and naturally.
 Remember the conversation context.
 """
+def search_web(query):
+    api_key = os.environ.get("TAVILY_API_KEY")
+
+    if not api_key:
+        return "Web search is not configured."
+
+    try:
+        response = requests.post(
+            "https://api.tavily.com/search",
+            json={
+                "api_key": api_key,
+                "query": query,
+                "search_depth": "basic",
+                "max_results": 5
+            },
+            timeout=15
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        results = []
+
+        for item in data.get("results", []):
+            results.append(
+                f"Title: {item.get('title')}\n"
+                f"Content: {item.get('content')}\n"
+                f"Source: {item.get('url')}"
+            )
+
+        return "\n\n".join(results) or "No results found."
+
+    except requests.RequestException as e:
+        return f"Web search failed: {e}"
 
 class ChatRequest(BaseModel):
     message: str
