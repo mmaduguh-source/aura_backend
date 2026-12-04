@@ -1,5 +1,6 @@
 import os
 import time
+import requests
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
