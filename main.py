@@ -140,7 +140,7 @@ def chat(request: ChatRequest):
                 contents=conversation_history,
                 config=types.GenerateContentConfig(
                     system_instruction=SYSTEM_PROMPT,
-                    max_output_tokens=200
+                    max_output_tokens=1000
                 )
             )
 
