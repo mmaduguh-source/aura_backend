@@ -75,15 +75,30 @@ def chat(request: ChatRequest):
     question_lower = question.lower()
 
     search_terms = [
-        "president", "prime minister", "latest",
-        "current", "today", "news", "weather",
-        "price", "2026", "recent", "who won"
-    ]
+    "president", "prime minister", "latest",
+    "current", "today", "news", "weather",
+    "price", "2026", "recent", "who won",
+    "dead", "died", "death", "alive",
+    "bronson reed"
+]
 
-    search_results = ""
+question_starts = (
+    "who ", "what ", "when ", "where ",
+    "which ", "is ", "are ", "did ",
+    "does ", "do ", "has ", "have ",
+    "can ", "why ", "how "
+)
 
-    if any(term in question_lower for term in search_terms):
-        search_results = search_web(question)
+should_search = (
+    "?" in question
+    or question_lower.startswith(question_starts)
+    or any(term in question_lower for term in search_terms)
+)
+
+search_results = ""
+
+if should_search:
+    search_results = search_web(question)
 
     user_message = question
 
