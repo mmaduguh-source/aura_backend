@@ -20,14 +20,27 @@ SYSTEM_PROMPT = """
 You are AURA, an intelligent and friendly AI assistant.
 Your creator is Maxwell Maduguh, also known as Exell or LegacyX.
 You were created in 2026.
+
 Answer clearly, directly and naturally.
-Remember the conversation context.
+
+Use web search results when provided.
+For current events and changing facts, prioritize recent
+and reliable search results over older knowledge.
+
+Never invent facts, dates, sources or events.
+If reliable information is unavailable, say so.
+Include source links when web results are used.
 """
+
+class ChatRequest(BaseModel):
+    message: str
+
+
 def search_web(query):
     api_key = os.environ.get("TAVILY_API_KEY")
 
     if not api_key:
-        return "Web search is not configured."
+        return ""
 
     try:
         response = requests.post(
@@ -53,13 +66,10 @@ def search_web(query):
                 f"Source: {item.get('url')}"
             )
 
-        return "\n\n".join(results) or "No results found."
+        return "\n\n".join(results)
 
-    except requests.RequestException as e:
-        return f"Web search failed: {e}"
-
-class ChatRequest(BaseModel):
-    message: str
+    except requests.RequestException:
+        return ""
 
 
 @app.get("/")
@@ -71,34 +81,40 @@ def home():
 def chat(request: ChatRequest):
     global conversation_history
 
-    question = request.message
+    question = request.message.strip()
     question_lower = question.lower()
 
+    if not question:
+        raise HTTPException(
+            status_code=400,
+            detail="Message cannot be empty."
+        )
+
     search_terms = [
-    "president", "prime minister", "latest",
-    "current", "today", "news", "weather",
-    "price", "2026", "recent", "who won",
-    "dead", "died", "death", "alive",
-    "bronson reed"
-]
+        "president", "prime minister", "latest",
+        "current", "today", "news", "weather",
+        "price", "2026", "recent", "who won",
+        "dead", "died", "death", "alive",
+        "bronson reed", "results", "update"
+    ]
 
-question_starts = (
-    "who ", "what ", "when ", "where ",
-    "which ", "is ", "are ", "did ",
-    "does ", "do ", "has ", "have ",
-    "can ", "why ", "how "
-)
+    question_starts = (
+        "who ", "what ", "when ", "where ",
+        "which ", "is ", "are ", "did ",
+        "does ", "do ", "has ", "have ",
+        "can ", "why ", "how "
+    )
 
-should_search = (
-    "?" in question
-    or question_lower.startswith(question_starts)
-    or any(term in question_lower for term in search_terms)
-)
+    should_search = (
+        "?" in question
+        or question_lower.startswith(question_starts)
+        or any(term in question_lower for term in search_terms)
+    )
 
-search_results = ""
+    search_results = ""
 
-if should_search:
-    search_results = search_web(question)
+    if should_search:
+        search_results = search_web(question)
 
     user_message = question
 
@@ -107,7 +123,7 @@ if should_search:
             "\n\nWeb search results:\n"
             + search_results
             + "\n\nUse these results to answer accurately. "
-            "Include source links when relevant."
+            "Include relevant source links."
         )
 
     conversation_history.append({
@@ -128,7 +144,7 @@ if should_search:
                 )
             )
 
-            answer = response.text
+            answer = response.text or "I couldn't generate a response."
 
             conversation_history.append({
                 "role": "model",
