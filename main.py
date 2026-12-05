@@ -1,5 +1,8 @@
+
 import os
 import time
+import base64
+import binascii
 import requests
 
 from fastapi import FastAPI, HTTPException
@@ -23,6 +26,10 @@ You were created in 2026.
 
 Answer clearly, directly and naturally.
 
+You can analyse images supplied by the user.
+Describe what is visible and answer questions about the image.
+Do not pretend to see an image if none was supplied.
+
 Use web search results when provided.
 For current events and changing facts, prioritize recent
 and reliable search results over older knowledge.
@@ -33,7 +40,9 @@ Include source links when web results are used.
 """
 
 class ChatRequest(BaseModel):
-    message: str
+    message: str = ""
+    image_base64: str | None = None
+    image_mime_type: str | None = None
 
 
 def search_web(query):
@@ -82,13 +91,63 @@ def chat(request: ChatRequest):
     global conversation_history
 
     question = request.message.strip()
-    question_lower = question.lower()
 
-    if not question:
+    if not question and not request.image_base64:
         raise HTTPException(
             status_code=400,
-            detail="Message cannot be empty."
+            detail="Enter a message or upload an image."
         )
+
+    image_part = None
+
+    if request.image_base64:
+        allowed_types = [
+            "image/jpeg",
+            "image/png",
+            "image/webp"
+        ]
+
+        mime_type = request.image_mime_type
+
+        if mime_type not in allowed_types:
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported image type."
+            )
+
+        if len(request.image_base64) > 14_000_000:
+            raise HTTPException(
+                status_code=413,
+                detail="Image is too large. Please use a smaller image."
+            )
+
+        try:
+            image_bytes = base64.b64decode(
+                request.image_base64,
+                validate=True
+            )
+
+            if len(image_bytes) > 10 * 1024 * 1024:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Image must be 10 MB or smaller."
+                )
+
+            image_part = types.Part.from_bytes(
+                data=image_bytes,
+                mime_type=mime_type
+            )
+
+        except (binascii.Error, ValueError):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid image data."
+            )
+
+    if not question:
+        question = "Please describe this image."
+
+    question_lower = question.lower()
 
     search_terms = [
         "president", "prime minister", "latest",
@@ -126,9 +185,14 @@ def chat(request: ChatRequest):
             "Include relevant source links."
         )
 
+    user_parts = [{"text": user_message}]
+
+    if image_part:
+        user_parts.append(image_part)
+
     conversation_history.append({
         "role": "user",
-        "parts": [{"text": user_message}]
+        "parts": user_parts
     })
 
     conversation_history = conversation_history[-10:]
