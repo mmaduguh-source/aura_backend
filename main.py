@@ -119,24 +119,21 @@ def home():
     return {"status": "AURA server is running"}
 
 
+
 @app.post("/chat")
 def chat(request: ChatRequest):
     global conversation_history
 
-        question = request.message.strip()
+    question = request.message.strip()
 
     if not question and not request.image_base64 and not request.images:
         raise HTTPException(
             status_code=400,
             detail="Enter a message or upload an image."
         )
-            status_code=400,
-            detail="Enter a message or upload an image."
-        )
 
     image_parts = []
 
-    # Keep support for the original single-image format
     images_to_process = list(request.images)
 
     if request.image_base64:
@@ -199,7 +196,7 @@ def chat(request: ChatRequest):
             )
 
     if not question:
-        question = "Please describe this image."
+        question = "Please describe these images."
 
     question_lower = question.lower()
 
@@ -239,9 +236,8 @@ def chat(request: ChatRequest):
             "Include relevant source links."
         )
 
-   user_parts = [{"text": user_message}]
-
-user_parts.extend(image_parts)
+    user_parts = [{"text": user_message}]
+    user_parts.extend(image_parts)
 
     conversation_history.append({
         "role": "user",
