@@ -14,6 +14,34 @@ from google.genai import types
 from google.genai.errors import ServerError
 
 app = FastAPI()
+def get_db_connection():
+    return psycopg.connect(
+        os.environ["DATABASE_URL"],
+        row_factory=dict_row
+    )
+
+
+def setup_database():
+    with get_db_connection() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_memories (
+                id BIGSERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                memory TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_user_memories_user_id
+            ON user_memories(user_id)
+        """)
+
+
+@app.on_event("startup")
+def startup():
+    setup_database()
 
 client = genai.Client(
     api_key=os.environ["GEMINI_API_KEY"]
