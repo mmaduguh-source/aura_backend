@@ -69,11 +69,14 @@ If reliable information is unavailable, say so.
 Include source links when web results are used.
 """
 
+from pydantic import BaseModel, Field
+
 class ChatRequest(BaseModel):
     message: str = ""
     image_base64: str | None = None
     image_mime_type: str | None = None
-user_id: str = "anonymous"
+    images: list[dict[str, str]] = Field(default_factory=list)
+    user_id: str = "anonymous"
 
 def search_web(query):
     api_key = os.environ.get("TAVILY_API_KEY")
