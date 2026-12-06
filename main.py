@@ -4,6 +4,8 @@ import time
 import base64
 import binascii
 import requests
+import psycopg
+from psycopg.rows import dict_row
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
