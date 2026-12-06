@@ -125,22 +125,38 @@ def chat(request: ChatRequest):
 
     question = request.message.strip()
 
-    if not question and not request.image_base64:
+        if not question and not request.image_base64 and not request.images:
         raise HTTPException(
             status_code=400,
             detail="Enter a message or upload an image."
         )
 
-    image_part = None
+    image_parts = []
+
+    # Keep support for the original single-image format
+    images_to_process = list(request.images)
 
     if request.image_base64:
-        allowed_types = [
-            "image/jpeg",
-            "image/png",
-            "image/webp"
-        ]
+        images_to_process.insert(0, {
+            "image_base64": request.image_base64,
+            "image_mime_type": request.image_mime_type
+        })
 
-        mime_type = request.image_mime_type
+    if len(images_to_process) > 5:
+        raise HTTPException(
+            status_code=400,
+            detail="You can upload a maximum of 5 images."
+        )
+
+    allowed_types = [
+        "image/jpeg",
+        "image/png",
+        "image/webp"
+    ]
+
+    for image in images_to_process:
+        mime_type = image.get("image_mime_type")
+        image_data = image.get("image_base64", "")
 
         if mime_type not in allowed_types:
             raise HTTPException(
@@ -148,27 +164,29 @@ def chat(request: ChatRequest):
                 detail="Unsupported image type."
             )
 
-        if len(request.image_base64) > 14_000_000:
+        if len(image_data) > 14_000_000:
             raise HTTPException(
                 status_code=413,
-                detail="Image is too large. Please use a smaller image."
+                detail="One of the images is too large."
             )
 
         try:
             image_bytes = base64.b64decode(
-                request.image_base64,
+                image_data,
                 validate=True
             )
 
             if len(image_bytes) > 10 * 1024 * 1024:
                 raise HTTPException(
                     status_code=413,
-                    detail="Image must be 10 MB or smaller."
+                    detail="Each image must be 10 MB or smaller."
                 )
 
-            image_part = types.Part.from_bytes(
-                data=image_bytes,
-                mime_type=mime_type
+            image_parts.append(
+                types.Part.from_bytes(
+                    data=image_bytes,
+                    mime_type=mime_type
+                )
             )
 
         except (binascii.Error, ValueError):
