@@ -123,10 +123,13 @@ def home():
 def chat(request: ChatRequest):
     global conversation_history
 
-    question = request.message.strip()
+        question = request.message.strip()
 
-        if not question and not request.image_base64 and not request.images:
+    if not question and not request.image_base64 and not request.images:
         raise HTTPException(
+            status_code=400,
+            detail="Enter a message or upload an image."
+        )
             status_code=400,
             detail="Enter a message or upload an image."
         )
