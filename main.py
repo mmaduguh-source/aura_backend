@@ -8,7 +8,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 from google.genai.errors import ServerError
@@ -236,10 +236,9 @@ def chat(request: ChatRequest):
             "Include relevant source links."
         )
 
-    user_parts = [{"text": user_message}]
+   user_parts = [{"text": user_message}]
 
-    if image_part:
-        user_parts.append(image_part)
+user_parts.extend(image_parts)
 
     conversation_history.append({
         "role": "user",
