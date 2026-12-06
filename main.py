@@ -73,7 +73,7 @@ class ChatRequest(BaseModel):
     message: str = ""
     image_base64: str | None = None
     image_mime_type: str | None = None
-
+user_id: str = "anonymous"
 
 def search_web(query):
     api_key = os.environ.get("TAVILY_API_KEY")
