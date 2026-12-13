@@ -5,6 +5,7 @@ import base64
 import binascii
 import uuid
 import tempfile
+import json
 
 import requests
 import psycopg
@@ -115,6 +116,14 @@ def setup_database():
             )
         """)
 
+        # Add sources support to existing databases.
+        # Existing messages automatically receive an empty list.
+        conn.execute("""
+            ALTER TABLE chat_messages
+            ADD COLUMN IF NOT EXISTS sources JSONB
+            NOT NULL DEFAULT '[]'::jsonb
+        """)
+
         conn.execute("""
             CREATE INDEX IF NOT EXISTS
             idx_chat_messages_conversation
@@ -142,7 +151,6 @@ def setup_database():
             ON voice_recordings(user_id, conversation_id)
         """)
 
-        # Gemini video file references
         conn.execute("""
             CREATE TABLE IF NOT EXISTS aura_videos (
                 id TEXT PRIMARY KEY,
@@ -233,7 +241,14 @@ Never say phrases such as:
 "I found this source"
 
 Simply answer the user's question directly.
+
+IMPORTANT:
+
+The application displays sources separately below your answer.
+Do not include a separate Sources or References section
+in your response.
 """
+
 
 # --------------------------------------------------
 # REQUEST MODELS
@@ -250,7 +265,6 @@ class ChatRequest(BaseModel):
         default_factory=list
     )
 
-    # IDs returned by /videos/upload
     video_ids: list[str] = Field(
         default_factory=list
     )
@@ -325,16 +339,24 @@ def search_web(query):
 
         for item in data.get("results", []):
 
+            url = item.get("url", "")
+
+            if not url.startswith(("https://", "http://")):
+                continue
+
             results.append({
-                "title": item.get("title", "Website"),
-                "url": item.get("url", ""),
+                "title": item.get("title") or "Website",
+                "url": url,
                 "content": item.get("content", "")
             })
 
         return results
 
-    except requests.RequestException:
+    except requests.RequestException as e:
+
+        print("WEB SEARCH ERROR:", str(e))
         return []
+
 
 # --------------------------------------------------
 # VIDEO UPLOAD
@@ -369,7 +391,6 @@ def upload_video(
         suffix = ".mp4"
 
     temporary_path = None
-    uploaded_file = None
 
     try:
 
@@ -407,12 +428,10 @@ def upload_video(
                 detail="The video is empty."
             )
 
-        # Upload to Gemini Files API
         uploaded_file = client.files.upload(
             file=temporary_path
         )
 
-        # Wait for Gemini to process the video
         start_time = time.time()
 
         while True:
@@ -450,7 +469,6 @@ def upload_video(
 
         video_id = str(uuid.uuid4())
 
-        # Create conversation if necessary
         with get_db_connection() as conn:
 
             conn.execute("""
@@ -626,7 +644,6 @@ def chat(request: ChatRequest):
 
     if request.video_ids:
 
-        # Remove duplicates
         video_ids = list(dict.fromkeys(request.video_ids))
 
         with get_db_connection() as conn:
@@ -701,7 +718,7 @@ def chat(request: ChatRequest):
         or any(term in question_lower for term in search_terms)
     )
 
-    search_results = ""
+    search_results = []
 
     if should_search:
         search_results = search_web(question)
@@ -710,12 +727,34 @@ def chat(request: ChatRequest):
 
     if search_results:
 
-        user_message += (
-            "\n\nWeb search results:\n"
-            + search_results
-            + "\n\nUse these results to answer accurately. "
-            "Include relevant source links."
+        search_context = "\n\n".join(
+            (
+                f"Title: {item['title']}\n"
+                f"Content: {item['content']}"
+            )
+            for item in search_results
         )
+
+        user_message += (
+            "\n\nVerified web information:\n"
+            + search_context
+            + "\n\nUse this information to answer accurately. "
+            "Do not mention or list the sources in your answer. "
+            "The application will display sources separately."
+        )
+
+    # ------------------------------
+    # PREPARE SEPARATE SOURCES
+    # ------------------------------
+
+    sources = [
+        {
+            "title": item["title"],
+            "url": item["url"]
+        }
+        for item in search_results
+        if item.get("url", "").startswith(("https://", "http://"))
+    ]
 
     # ------------------------------
     # BUILD USER MESSAGE
@@ -836,23 +875,27 @@ def chat(request: ChatRequest):
                     saved_question
                 ))
 
+                # Save the assistant answer and its sources.
                 conn.execute("""
                     INSERT INTO chat_messages (
                         user_id,
                         conversation_id,
                         role,
-                        content
+                        content,
+                        sources
                     )
-                    VALUES (%s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s::jsonb)
                 """, (
                     request.user_id,
                     request.conversation_id,
                     "model",
-                    answer
+                    answer,
+                    json.dumps(sources)
                 ))
 
             return {
                 "answer": answer,
+                "sources": sources,
                 "conversation_id": request.conversation_id
             }
 
@@ -943,8 +986,9 @@ def get_conversation(
                 detail="Conversation not found."
             )
 
+        # Sources are returned with every saved message.
         messages = conn.execute("""
-            SELECT id, role, content, created_at
+            SELECT id, role, content, sources, created_at
             FROM chat_messages
             WHERE user_id = %s
             AND conversation_id = %s
