@@ -185,6 +185,21 @@ Answer clearly, directly and naturally.
 Do not use a user's name or nickname unless they ask
 or it is relevant to the conversation.
 
+FORMATTING RULES:
+
+Never use asterisks for emphasis or formatting.
+Do not use **bold**, *italic*, or asterisk-based bullet points.
+
+When emphasis is genuinely necessary, use double quotation marks
+around the emphasized word or phrase.
+
+Do not overuse quotation marks.
+Keep formatting clean, simple and readable.
+
+Do not use unnecessary Markdown formatting.
+
+MEDIA:
+
 You can analyse images and videos supplied by the user.
 
 For images:
@@ -197,16 +212,28 @@ Do not claim to see details that are not present.
 
 Do not pretend to see media if none was supplied.
 
+WEB INFORMATION:
+
 Use web search results when provided.
+
 For current events and changing facts, prioritize recent
 and reliable search results over older knowledge.
 
 Never invent facts, dates, sources or events.
 If reliable information is unavailable, say so.
 
-Include source links when web results are used.
-"""
+Sources are supplied separately by the application.
+Do not mention sources, citations, reference lists or URLs
+in your actual answer.
 
+Never say phrases such as:
+"According to my sources"
+"According to the website"
+"Here are my sources"
+"I found this source"
+
+Simply answer the user's question directly.
+"""
 
 # --------------------------------------------------
 # REQUEST MODELS
