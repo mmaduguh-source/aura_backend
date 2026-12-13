@@ -302,7 +302,7 @@ def search_web(query):
     api_key = os.environ.get("TAVILY_API_KEY")
 
     if not api_key:
-        return ""
+        return []
 
     try:
 
@@ -325,29 +325,16 @@ def search_web(query):
 
         for item in data.get("results", []):
 
-            results.append(
-                f"Title: {item.get('title')}\n"
-                f"Content: {item.get('content')}\n"
-                f"Source: {item.get('url')}"
-            )
+            results.append({
+                "title": item.get("title", "Website"),
+                "url": item.get("url", ""),
+                "content": item.get("content", "")
+            })
 
-        return "\n\n".join(results)
+        return results
 
     except requests.RequestException:
-        return ""
-
-
-# --------------------------------------------------
-# HOME
-# --------------------------------------------------
-
-@app.get("/")
-def home():
-
-    return {
-        "status": "AURA server is running"
-    }
-
+        return []
 
 # --------------------------------------------------
 # VIDEO UPLOAD
