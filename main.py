@@ -4,13 +4,21 @@ import time
 import base64
 import binascii
 import uuid
+import tempfile
 
 import requests
 import psycopg
 
 from psycopg.rows import dict_row
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Query,
+    File,
+    UploadFile,
+    Form
+)
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -21,9 +29,33 @@ from google.genai.errors import ServerError
 
 app = FastAPI()
 
+client = genai.Client(
+    api_key=os.environ["GEMINI_API_KEY"]
+)
+
+MODEL_NAME = "gemini-3.5-flash-lite"
+
+MAX_IMAGE_SIZE = 10 * 1024 * 1024
+MAX_VIDEO_SIZE = 100 * 1024 * 1024
+
+ALLOWED_IMAGE_TYPES = [
+    "image/jpeg",
+    "image/png",
+    "image/webp"
+]
+
+ALLOWED_VIDEO_TYPES = [
+    "video/mp4",
+    "video/mpeg",
+    "video/quicktime",
+    "video/webm",
+    "video/x-msvideo",
+    "video/3gpp"
+]
+
 
 # --------------------------------------------------
-# DATABASE CONNECTION
+# DATABASE
 # --------------------------------------------------
 
 def get_db_connection():
@@ -34,9 +66,9 @@ def get_db_connection():
 
 
 def setup_database():
+
     with get_db_connection() as conn:
 
-        # Existing AURA memory table
         conn.execute("""
             CREATE TABLE IF NOT EXISTS user_memories (
                 id BIGSERIAL PRIMARY KEY,
@@ -52,7 +84,6 @@ def setup_database():
             ON user_memories(user_id)
         """)
 
-        # Conversations
         conn.execute("""
             CREATE TABLE IF NOT EXISTS conversations (
                 user_id TEXT NOT NULL,
@@ -60,7 +91,6 @@ def setup_database():
                 title TEXT NOT NULL DEFAULT 'New conversation',
                 created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-
                 PRIMARY KEY (user_id, conversation_id)
             )
         """)
@@ -71,7 +101,6 @@ def setup_database():
             ON conversations(user_id, updated_at DESC)
         """)
 
-        # Individual messages
         conn.execute("""
             CREATE TABLE IF NOT EXISTS chat_messages (
                 id BIGSERIAL PRIMARY KEY,
@@ -80,7 +109,6 @@ def setup_database():
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-
                 FOREIGN KEY (user_id, conversation_id)
                 REFERENCES conversations(user_id, conversation_id)
                 ON DELETE CASCADE
@@ -93,7 +121,6 @@ def setup_database():
             ON chat_messages(user_id, conversation_id, id)
         """)
 
-        # Saved voice recordings
         conn.execute("""
             CREATE TABLE IF NOT EXISTS voice_recordings (
                 id TEXT PRIMARY KEY,
@@ -103,7 +130,6 @@ def setup_database():
                 audio_data BYTEA NOT NULL,
                 duration_ms INTEGER NOT NULL DEFAULT 0,
                 created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-
                 FOREIGN KEY (user_id, conversation_id)
                 REFERENCES conversations(user_id, conversation_id)
                 ON DELETE CASCADE
@@ -116,6 +142,28 @@ def setup_database():
             ON voice_recordings(user_id, conversation_id)
         """)
 
+        # Gemini video file references
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS aura_videos (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                gemini_file_name TEXT NOT NULL,
+                gemini_file_uri TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id, conversation_id)
+                REFERENCES conversations(user_id, conversation_id)
+                ON DELETE CASCADE
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_aura_videos_conversation
+            ON aura_videos(user_id, conversation_id)
+        """)
+
 
 @app.on_event("startup")
 def startup():
@@ -123,13 +171,8 @@ def startup():
 
 
 # --------------------------------------------------
-# GEMINI
+# AURA SYSTEM PROMPT
 # --------------------------------------------------
-
-client = genai.Client(
-    api_key=os.environ["GEMINI_API_KEY"]
-)
-
 
 SYSTEM_PROMPT = """
 You are AURA, an intelligent and friendly AI assistant.
@@ -142,9 +185,17 @@ Answer clearly, directly and naturally.
 Do not use a user's name or nickname unless they ask
 or it is relevant to the conversation.
 
-You can analyse images supplied by the user.
-Describe what is visible and answer questions about the image.
-Do not pretend to see an image if none was supplied.
+You can analyse images and videos supplied by the user.
+
+For images:
+Describe what is visible and answer questions about them.
+
+For videos:
+Understand the visual content, actions, scenes and events.
+Answer questions about the video accurately.
+Do not claim to see details that are not present.
+
+Do not pretend to see media if none was supplied.
 
 Use web search results when provided.
 For current events and changing facts, prioritize recent
@@ -162,18 +213,27 @@ Include source links when web results are used.
 # --------------------------------------------------
 
 class ChatRequest(BaseModel):
+
     message: str = ""
 
     image_base64: str | None = None
     image_mime_type: str | None = None
 
-    images: list[dict[str, str]] = Field(default_factory=list)
+    images: list[dict[str, str]] = Field(
+        default_factory=list
+    )
+
+    # IDs returned by /videos/upload
+    video_ids: list[str] = Field(
+        default_factory=list
+    )
 
     user_id: str = "anonymous"
     conversation_id: str = "default"
 
 
 class RecordingRequest(BaseModel):
+
     user_id: str = "anonymous"
     conversation_id: str
 
@@ -188,7 +248,7 @@ class RecordingRequest(BaseModel):
 
 
 # --------------------------------------------------
-# VALIDATION HELPERS
+# VALIDATION
 # --------------------------------------------------
 
 def validate_user_and_conversation(user_id, conversation_id):
@@ -218,6 +278,7 @@ def search_web(query):
         return ""
 
     try:
+
         response = requests.post(
             "https://api.tavily.com/search",
             json={
@@ -262,6 +323,186 @@ def home():
 
 
 # --------------------------------------------------
+# VIDEO UPLOAD
+# --------------------------------------------------
+
+@app.post("/videos/upload")
+def upload_video(
+    file: UploadFile = File(...),
+    user_id: str = Form(...),
+    conversation_id: str = Form(...)
+):
+
+    validate_user_and_conversation(
+        user_id,
+        conversation_id
+    )
+
+    mime_type = (file.content_type or "").lower()
+
+    if mime_type not in ALLOWED_VIDEO_TYPES:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported video format."
+        )
+
+    suffix = os.path.splitext(
+        file.filename or "video.mp4"
+    )[1]
+
+    if not suffix:
+        suffix = ".mp4"
+
+    temporary_path = None
+    uploaded_file = None
+
+    try:
+
+        total_size = 0
+
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=suffix
+        ) as temporary_file:
+
+            temporary_path = temporary_file.name
+
+            while True:
+
+                chunk = file.file.read(1024 * 1024)
+
+                if not chunk:
+                    break
+
+                total_size += len(chunk)
+
+                if total_size > MAX_VIDEO_SIZE:
+
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Video must be 100 MB or smaller."
+                    )
+
+                temporary_file.write(chunk)
+
+        if total_size == 0:
+
+            raise HTTPException(
+                status_code=400,
+                detail="The video is empty."
+            )
+
+        # Upload to Gemini Files API
+        uploaded_file = client.files.upload(
+            file=temporary_path
+        )
+
+        # Wait for Gemini to process the video
+        start_time = time.time()
+
+        while True:
+
+            state = uploaded_file.state
+
+            state_name = (
+                state.name
+                if state is not None
+                else "PROCESSING"
+            )
+
+            if state_name == "ACTIVE":
+                break
+
+            if state_name == "FAILED":
+
+                raise HTTPException(
+                    status_code=500,
+                    detail="Gemini could not process this video."
+                )
+
+            if time.time() - start_time > 240:
+
+                raise HTTPException(
+                    status_code=504,
+                    detail="Video processing took too long. Please try again."
+                )
+
+            time.sleep(5)
+
+            uploaded_file = client.files.get(
+                name=uploaded_file.name
+            )
+
+        video_id = str(uuid.uuid4())
+
+        # Create conversation if necessary
+        with get_db_connection() as conn:
+
+            conn.execute("""
+                INSERT INTO conversations (
+                    user_id,
+                    conversation_id,
+                    title
+                )
+                VALUES (%s, %s, %s)
+
+                ON CONFLICT (user_id, conversation_id)
+                DO UPDATE SET
+                    updated_at = CURRENT_TIMESTAMP
+            """, (
+                user_id,
+                conversation_id,
+                "Video conversation"
+            ))
+
+            conn.execute("""
+                INSERT INTO aura_videos (
+                    id,
+                    user_id,
+                    conversation_id,
+                    gemini_file_name,
+                    gemini_file_uri,
+                    mime_type
+                )
+                VALUES (%s, %s, %s, %s, %s, %s)
+            """, (
+                video_id,
+                user_id,
+                conversation_id,
+                uploaded_file.name,
+                uploaded_file.uri,
+                mime_type
+            ))
+
+        return {
+            "success": True,
+            "video_id": video_id,
+            "mime_type": mime_type,
+            "message": "Video uploaded and processed successfully."
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+
+        print("VIDEO UPLOAD ERROR:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Video upload failed. Please try again."
+        )
+
+    finally:
+
+        if temporary_path and os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+        file.file.close()
+
+
+# --------------------------------------------------
 # CHAT
 # --------------------------------------------------
 
@@ -275,14 +516,22 @@ def chat(request: ChatRequest):
         request.conversation_id
     )
 
-    if not question and not request.image_base64 and not request.images:
+    if (
+        not question
+        and not request.image_base64
+        and not request.images
+        and not request.video_ids
+    ):
 
         raise HTTPException(
             status_code=400,
-            detail="Enter a message or upload an image."
+            detail="Enter a message or upload media."
         )
 
-    # Prepare images
+    # ------------------------------
+    # PROCESS IMAGES
+    # ------------------------------
+
     image_parts = []
 
     images_to_process = list(request.images)
@@ -301,18 +550,12 @@ def chat(request: ChatRequest):
             detail="You can upload a maximum of 5 images."
         )
 
-    allowed_image_types = [
-        "image/jpeg",
-        "image/png",
-        "image/webp"
-    ]
-
     for image in images_to_process:
 
         mime_type = image.get("image_mime_type")
         image_data = image.get("image_base64", "")
 
-        if mime_type not in allowed_image_types:
+        if mime_type not in ALLOWED_IMAGE_TYPES:
 
             raise HTTPException(
                 status_code=400,
@@ -333,7 +576,7 @@ def chat(request: ChatRequest):
                 validate=True
             )
 
-            if len(image_bytes) > 10 * 1024 * 1024:
+            if len(image_bytes) > MAX_IMAGE_SIZE:
 
                 raise HTTPException(
                     status_code=413,
@@ -354,10 +597,73 @@ def chat(request: ChatRequest):
                 detail="Invalid image data."
             )
 
-    if not question:
-        question = "Please describe these images."
+    # ------------------------------
+    # PROCESS VIDEOS
+    # ------------------------------
 
-    # Decide whether to search the web
+    if len(request.video_ids) > 2:
+
+        raise HTTPException(
+            status_code=400,
+            detail="You can upload a maximum of 2 videos."
+        )
+
+    video_parts = []
+
+    if request.video_ids:
+
+        # Remove duplicates
+        video_ids = list(dict.fromkeys(request.video_ids))
+
+        with get_db_connection() as conn:
+
+            video_rows = conn.execute("""
+                SELECT
+                    id,
+                    gemini_file_name,
+                    gemini_file_uri,
+                    mime_type
+                FROM aura_videos
+                WHERE id = ANY(%s)
+                AND user_id = %s
+                AND conversation_id = %s
+            """, (
+                video_ids,
+                request.user_id,
+                request.conversation_id
+            )).fetchall()
+
+        if len(video_rows) != len(video_ids):
+
+            raise HTTPException(
+                status_code=404,
+                detail="One or more videos could not be found."
+            )
+
+        for video in video_rows:
+
+            video_parts.append(
+                types.Part.from_uri(
+                    file_uri=video["gemini_file_uri"],
+                    mime_type=video["mime_type"]
+                )
+            )
+
+    if not question:
+
+        if video_parts and image_parts:
+            question = "Please analyse the uploaded images and videos."
+
+        elif video_parts:
+            question = "Please describe and analyse this video."
+
+        else:
+            question = "Please describe these images."
+
+    # ------------------------------
+    # WEB SEARCH
+    # ------------------------------
+
     question_lower = question.lower()
 
     search_terms = [
@@ -397,10 +703,21 @@ def chat(request: ChatRequest):
             "Include relevant source links."
         )
 
-    user_parts = [{"text": user_message}]
-    user_parts.extend(image_parts)
+    # ------------------------------
+    # BUILD USER MESSAGE
+    # ------------------------------
 
-    # Load this conversation's previous messages
+    user_parts = [
+        types.Part.from_text(text=user_message)
+    ]
+
+    user_parts.extend(image_parts)
+    user_parts.extend(video_parts)
+
+    # ------------------------------
+    # LOAD CONVERSATION HISTORY
+    # ------------------------------
+
     with get_db_connection() as conn:
 
         rows = conn.execute("""
@@ -428,19 +745,23 @@ def chat(request: ChatRequest):
             ]
         })
 
-    # Add the current message
-    conversation_contents.append({
-        "role": "user",
-        "parts": user_parts
-    })
+    conversation_contents.append(
+        types.Content(
+            role="user",
+            parts=user_parts
+        )
+    )
 
-    # Ask Gemini
+    # ------------------------------
+    # GEMINI RESPONSE
+    # ------------------------------
+
     for attempt in range(3):
 
         try:
 
             response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
+                model=MODEL_NAME,
                 contents=conversation_contents,
                 config=types.GenerateContentConfig(
                     system_instruction=SYSTEM_PROMPT,
@@ -448,9 +769,15 @@ def chat(request: ChatRequest):
                 )
             )
 
-            answer = response.text or "I couldn't generate a response."
+            answer = (
+                response.text
+                or "I couldn't generate a response."
+            )
 
-            # Save conversation and messages
+            # ------------------------------
+            # SAVE CONVERSATION
+            # ------------------------------
+
             with get_db_connection() as conn:
 
                 title = question[:80]
@@ -472,6 +799,14 @@ def chat(request: ChatRequest):
                     title
                 ))
 
+                saved_question = question
+
+                if image_parts:
+                    saved_question += "\n[Image attached]"
+
+                if video_parts:
+                    saved_question += "\n[Video attached]"
+
                 conn.execute("""
                     INSERT INTO chat_messages (
                         user_id,
@@ -484,7 +819,7 @@ def chat(request: ChatRequest):
                     request.user_id,
                     request.conversation_id,
                     "user",
-                    question
+                    saved_question
                 ))
 
                 conn.execute("""
@@ -509,7 +844,10 @@ def chat(request: ChatRequest):
 
         except ServerError as e:
 
-            if "503" not in str(e) and "UNAVAILABLE" not in str(e):
+            if (
+                "503" not in str(e)
+                and "UNAVAILABLE" not in str(e)
+            ):
                 raise
 
             if attempt == 2:
@@ -734,7 +1072,6 @@ def save_recording(request: RecordingRequest):
 
     with get_db_connection() as conn:
 
-        # Create the conversation if it does not exist yet
         conn.execute("""
             INSERT INTO conversations (
                 user_id,
