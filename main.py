@@ -1,4 +1,4 @@
-```python
+
 import os
 import time
 import base64
@@ -1358,4 +1358,4 @@ def delete_recording(
         "success": True,
         "message": "Recording deleted."
     }
-```
+
