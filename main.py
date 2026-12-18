@@ -1,4 +1,4 @@
-
+```python
 import os
 import time
 import base64
@@ -116,8 +116,6 @@ def setup_database():
             )
         """)
 
-        # Add sources support to existing databases.
-        # Existing messages automatically receive an empty list.
         conn.execute("""
             ALTER TABLE chat_messages
             ADD COLUMN IF NOT EXISTS sources JSONB
@@ -242,8 +240,6 @@ Never say phrases such as:
 
 Simply answer the user's question directly.
 
-IMPORTANT:
-
 The application displays sources separately below your answer.
 Do not include a separate Sources or References section
 in your response.
@@ -285,6 +281,15 @@ class RecordingRequest(BaseModel):
         default=0,
         ge=0,
         le=600000
+    )
+
+
+class EditMessageRequest(BaseModel):
+
+    user_id: str
+    content: str = Field(
+        min_length=1,
+        max_length=20000
     )
 
 
@@ -560,9 +565,7 @@ def chat(request: ChatRequest):
             detail="Enter a message or upload media."
         )
 
-    # ------------------------------
     # PROCESS IMAGES
-    # ------------------------------
 
     image_parts = []
 
@@ -629,9 +632,7 @@ def chat(request: ChatRequest):
                 detail="Invalid image data."
             )
 
-    # ------------------------------
     # PROCESS VIDEOS
-    # ------------------------------
 
     if len(request.video_ids) > 2:
 
@@ -691,9 +692,7 @@ def chat(request: ChatRequest):
         else:
             question = "Please describe these images."
 
-    # ------------------------------
     # WEB SEARCH
-    # ------------------------------
 
     question_lower = question.lower()
 
@@ -743,10 +742,6 @@ def chat(request: ChatRequest):
             "The application will display sources separately."
         )
 
-    # ------------------------------
-    # PREPARE SEPARATE SOURCES
-    # ------------------------------
-
     sources = [
         {
             "title": item["title"],
@@ -756,9 +751,7 @@ def chat(request: ChatRequest):
         if item.get("url", "").startswith(("https://", "http://"))
     ]
 
-    # ------------------------------
     # BUILD USER MESSAGE
-    # ------------------------------
 
     user_parts = [
         types.Part.from_text(text=user_message)
@@ -767,9 +760,7 @@ def chat(request: ChatRequest):
     user_parts.extend(image_parts)
     user_parts.extend(video_parts)
 
-    # ------------------------------
     # LOAD CONVERSATION HISTORY
-    # ------------------------------
 
     with get_db_connection() as conn:
 
@@ -805,9 +796,7 @@ def chat(request: ChatRequest):
         )
     )
 
-    # ------------------------------
     # GEMINI RESPONSE
-    # ------------------------------
 
     for attempt in range(3):
 
@@ -827,9 +816,7 @@ def chat(request: ChatRequest):
                 or "I couldn't generate a response."
             )
 
-            # ------------------------------
             # SAVE CONVERSATION
-            # ------------------------------
 
             with get_db_connection() as conn:
 
@@ -860,7 +847,7 @@ def chat(request: ChatRequest):
                 if video_parts:
                     saved_question += "\n[Video attached]"
 
-                conn.execute("""
+                user_message = conn.execute("""
                     INSERT INTO chat_messages (
                         user_id,
                         conversation_id,
@@ -868,15 +855,15 @@ def chat(request: ChatRequest):
                         content
                     )
                     VALUES (%s, %s, %s, %s)
+                    RETURNING id
                 """, (
                     request.user_id,
                     request.conversation_id,
                     "user",
                     saved_question
-                ))
+                )).fetchone()
 
-                # Save the assistant answer and its sources.
-                conn.execute("""
+                assistant_message = conn.execute("""
                     INSERT INTO chat_messages (
                         user_id,
                         conversation_id,
@@ -885,18 +872,21 @@ def chat(request: ChatRequest):
                         sources
                     )
                     VALUES (%s, %s, %s, %s, %s::jsonb)
+                    RETURNING id
                 """, (
                     request.user_id,
                     request.conversation_id,
                     "model",
                     answer,
                     json.dumps(sources)
-                ))
+                )).fetchone()
 
             return {
                 "answer": answer,
                 "sources": sources,
-                "conversation_id": request.conversation_id
+                "conversation_id": request.conversation_id,
+                "user_message_id": user_message["id"],
+                "assistant_message_id": assistant_message["id"]
             }
 
         except ServerError as e:
@@ -915,6 +905,118 @@ def chat(request: ChatRequest):
                 )
 
             time.sleep(2 ** (attempt + 1))
+
+
+# --------------------------------------------------
+# EDIT AND DELETE INDIVIDUAL MESSAGES
+# --------------------------------------------------
+
+@app.patch("/messages/{message_id}")
+def edit_message(
+    message_id: int,
+    request: EditMessageRequest
+):
+
+    if not request.user_id or len(request.user_id) > 100:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid user ID."
+        )
+
+    content = request.content.strip()
+
+    if not content:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Message cannot be empty."
+        )
+
+    with get_db_connection() as conn:
+
+        result = conn.execute("""
+            UPDATE chat_messages
+            SET content = %s
+            WHERE id = %s
+            AND user_id = %s
+            AND role = 'user'
+            RETURNING id, conversation_id, content, created_at
+        """, (
+            content,
+            message_id,
+            request.user_id
+        )).fetchone()
+
+        if not result:
+
+            raise HTTPException(
+                status_code=404,
+                detail="Message not found or cannot be edited."
+            )
+
+        conn.execute("""
+            UPDATE conversations
+            SET updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = %s
+            AND conversation_id = %s
+        """, (
+            request.user_id,
+            result["conversation_id"]
+        ))
+
+    return {
+        "success": True,
+        "message": result
+    }
+
+
+@app.delete("/messages/{message_id}")
+def delete_message(
+    message_id: int,
+    user_id: str = Query(...)
+):
+
+    if not user_id or len(user_id) > 100:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid user ID."
+        )
+
+    with get_db_connection() as conn:
+
+        result = conn.execute("""
+            DELETE FROM chat_messages
+            WHERE id = %s
+            AND user_id = %s
+            RETURNING id, conversation_id
+        """, (
+            message_id,
+            user_id
+        )).fetchone()
+
+        if not result:
+
+            raise HTTPException(
+                status_code=404,
+                detail="Message not found."
+            )
+
+        conn.execute("""
+            UPDATE conversations
+            SET updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = %s
+            AND conversation_id = %s
+        """, (
+            user_id,
+            result["conversation_id"]
+        ))
+
+    return {
+        "success": True,
+        "message": "Message deleted."
+    }
 
 
 # --------------------------------------------------
@@ -986,7 +1088,6 @@ def get_conversation(
                 detail="Conversation not found."
             )
 
-        # Sources are returned with every saved message.
         messages = conn.execute("""
             SELECT id, role, content, sources, created_at
             FROM chat_messages
@@ -1257,3 +1358,4 @@ def delete_recording(
         "success": True,
         "message": "Recording deleted."
     }
+```
