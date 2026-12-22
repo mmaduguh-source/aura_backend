@@ -1,3 +1,4 @@
+
 import os
 import time
 import base64
@@ -60,6 +61,14 @@ ALLOWED_VIDEO_TYPES = [
     "video/webm", "video/x-msvideo", "video/3gpp"
 ]
 
+ACCOUNT_STATUSES = {
+    "active",
+    "blocked",
+    "suspended",
+    "revoked",
+    "disabled"
+}
+
 ADMIN_ROLES = {
     "super_admin": {
         "users.read", "users.block", "users.suspend",
@@ -88,6 +97,7 @@ ALLOWED_FEATURES = {
 # ==================================================
 
 def get_jwt_secret():
+
     secret = os.environ.get("JWT_SECRET_KEY")
 
     if not secret or len(secret) < 32:
@@ -99,6 +109,7 @@ def get_jwt_secret():
 
 
 def get_db_connection():
+
     return psycopg.connect(
         os.environ["DATABASE_URL"],
         row_factory=dict_row
@@ -106,19 +117,43 @@ def get_db_connection():
 
 
 def hash_token(token):
+
     return hashlib.sha256(
         token.encode("utf-8")
     ).hexdigest()
 
 
 def create_refresh_token():
+
     return secrets.token_urlsafe(64)
 
 
 def hash_refresh_token(token):
+
     return hashlib.sha256(
         token.encode("utf-8")
     ).hexdigest()
+
+
+def serialize_datetime(value):
+
+    return value.isoformat() if value else None
+
+
+def get_account_restriction_details(user):
+
+    return {
+        "code": "ACCOUNT_RESTRICTED",
+        "account_status": user["account_status"],
+        "reason": user.get("restriction_reason"),
+        "message": user.get("restriction_message"),
+        "restricted_at": serialize_datetime(
+            user.get("restricted_at")
+        ),
+        "expires_at": serialize_datetime(
+            user.get("restriction_expires_at")
+        )
+    }
 
 
 # ==================================================
@@ -150,6 +185,26 @@ def setup_database():
             ALTER TABLE users
             ADD COLUMN IF NOT EXISTS restricted_features
             JSONB NOT NULL DEFAULT '[]'::jsonb
+        """)
+
+        conn.execute("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS restriction_reason TEXT
+        """)
+
+        conn.execute("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS restriction_message TEXT
+        """)
+
+        conn.execute("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS restricted_at TIMESTAMPTZ
+        """)
+
+        conn.execute("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS restriction_expires_at TIMESTAMPTZ
         """)
 
         conn.execute("""
@@ -355,6 +410,7 @@ def setup_database():
 
 @app.on_event("startup")
 def startup():
+
     get_jwt_secret()
     setup_database()
 
@@ -458,6 +514,8 @@ class AdminLoginRequest(BaseModel):
 
 class AccountActionRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=500)
+    message: str = Field(default="", max_length=1000)
+    expires_at: datetime | None = None
 
 
 class FeatureRestrictionRequest(BaseModel):
@@ -515,11 +573,12 @@ def create_user_session(conn, user_id):
     return access_token, refresh_token
 
 
-def get_current_user(
+def get_authenticated_user(
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)
 ):
 
     try:
+
         payload = jwt.decode(
             credentials.credentials,
             get_jwt_secret(),
@@ -540,12 +599,14 @@ def get_current_user(
             )
 
     except jwt.ExpiredSignatureError:
+
         raise HTTPException(
             status_code=401,
             detail="ACCESS_TOKEN_EXPIRED"
         )
 
     except jwt.InvalidTokenError:
+
         raise HTTPException(
             status_code=401,
             detail="Invalid authentication token."
@@ -565,6 +626,7 @@ def get_current_user(
         )).fetchone()
 
         if not session:
+
             raise HTTPException(
                 status_code=401,
                 detail="SESSION_REVOKED"
@@ -572,37 +634,77 @@ def get_current_user(
 
         user = conn.execute("""
             SELECT
-                id, email, display_name, is_verified,
-                account_status, restricted_features
+                id,
+                email,
+                display_name,
+                is_verified,
+                account_status,
+                restricted_features,
+                restriction_reason,
+                restriction_message,
+                restricted_at,
+                restriction_expires_at
             FROM users
             WHERE id = %s
         """, (user_id,)).fetchone()
 
     if not user:
+
         raise HTTPException(
             status_code=401,
             detail="Account not found."
         )
 
-    if user["account_status"] == "blocked":
-        raise HTTPException(
-            status_code=403,
-            detail="Your AURA account has been blocked."
-        )
+    user["session_id"] = session_id
 
-    if user["account_status"] == "suspended":
+    return user
+
+
+def get_current_user(
+    user=Depends(get_authenticated_user)
+):
+
+    status = user["account_status"]
+    expires_at = user["restriction_expires_at"]
+
+    # Restore an expired temporary restriction.
+    if (
+        status != "active"
+        and expires_at
+        and expires_at <= datetime.now(timezone.utc)
+    ):
+
+        with get_db_connection() as conn:
+
+            conn.execute("""
+                UPDATE users
+                SET account_status = 'active',
+                    restriction_reason = NULL,
+                    restriction_message = NULL,
+                    restricted_at = NULL,
+                    restriction_expires_at = NULL
+                WHERE id = %s
+            """, (user["id"],))
+
+        user["account_status"] = "active"
+        user["restriction_reason"] = None
+        user["restriction_message"] = None
+        user["restricted_at"] = None
+        user["restriction_expires_at"] = None
+
+    if user["account_status"] != "active":
+
         raise HTTPException(
             status_code=403,
-            detail="Your AURA account is temporarily suspended."
+            detail=get_account_restriction_details(user)
         )
 
     if not user["is_verified"]:
+
         raise HTTPException(
             status_code=403,
             detail="Please verify your email address."
         )
-
-    user["session_id"] = session_id
 
     return user
 
@@ -612,15 +714,23 @@ def require_feature(user, feature):
     restricted = user["restricted_features"] or []
 
     if feature in restricted:
+
         raise HTTPException(
             status_code=403,
-            detail=f"This feature has been restricted on your account: {feature}"
+            detail={
+                "code": "FEATURE_RESTRICTED",
+                "feature": feature,
+                "message": (
+                    "This feature has been restricted on your account."
+                )
+            }
         )
 
 
 def validate_conversation_id(conversation_id):
 
     if not conversation_id or len(conversation_id) > 100:
+
         raise HTTPException(
             status_code=400,
             detail="Invalid conversation ID."
@@ -630,6 +740,7 @@ def validate_conversation_id(conversation_id):
 def validate_user_and_conversation(user_id, conversation_id):
 
     if not user_id or len(user_id) > 100:
+
         raise HTTPException(
             status_code=400,
             detail="Invalid user ID."
@@ -639,7 +750,7 @@ def validate_user_and_conversation(user_id, conversation_id):
 
 
 # ==================================================
-# AURA REFRESH TOKEN — CORRECTED
+# AURA REFRESH TOKEN
 # ==================================================
 
 @app.post("/auth/refresh")
@@ -673,20 +784,6 @@ def refresh_user_session(request: RefreshTokenRequest):
                 "SESSION_REVOKED"
             )
 
-        elif session["account_status"] != "active":
-
-            conn.execute("""
-                UPDATE user_sessions
-                SET revoked_at = CURRENT_TIMESTAMP
-                WHERE id = %s
-                AND revoked_at IS NULL
-            """, (session["id"],))
-
-            account_error = (
-                403,
-                "Your AURA account is not active."
-            )
-
         elif not session["is_verified"]:
 
             conn.execute("""
@@ -718,8 +815,8 @@ def refresh_user_session(request: RefreshTokenRequest):
                 session["id"]
             )
 
-    # The transaction has committed before errors are raised.
     if account_error:
+
         raise HTTPException(
             status_code=account_error[0],
             detail=account_error[1]
@@ -739,7 +836,7 @@ def refresh_user_session(request: RefreshTokenRequest):
 # ==================================================
 
 @app.post("/auth/logout")
-def logout_user(user=Depends(get_current_user)):
+def logout_user(user=Depends(get_authenticated_user)):
 
     with get_db_connection() as conn:
 
@@ -788,6 +885,7 @@ def get_current_admin(
 ):
 
     try:
+
         payload = jwt.decode(
             credentials.credentials,
             get_jwt_secret(),
@@ -797,24 +895,28 @@ def get_current_admin(
         admin_id = payload.get("sub")
 
         if not admin_id or payload.get("type") != "blaze_admin":
+
             raise HTTPException(
                 status_code=401,
                 detail="A valid BLAZE administrator token is required."
             )
 
     except jwt.ExpiredSignatureError:
+
         raise HTTPException(
             status_code=401,
             detail="Administrator session expired. Log in again."
         )
 
     except jwt.InvalidTokenError:
+
         raise HTTPException(
             status_code=401,
             detail="Invalid administrator token."
         )
 
     with get_db_connection() as conn:
+
         admin = conn.execute("""
             SELECT id, email, display_name, role, is_active
             FROM blaze_admins
@@ -822,6 +924,7 @@ def get_current_admin(
         """, (admin_id,)).fetchone()
 
     if not admin or not admin["is_active"]:
+
         raise HTTPException(
             status_code=403,
             detail="Administrator account is inactive or unavailable."
@@ -837,6 +940,7 @@ def require_admin_permission(permission):
         permissions = ADMIN_ROLES.get(admin["role"], set())
 
         if permission not in permissions:
+
             raise HTTPException(
                 status_code=403,
                 detail="You do not have permission to perform this action."
@@ -884,6 +988,7 @@ def blaze_bootstrap(
     expected_secret = os.environ.get("BLAZE_BOOTSTRAP_SECRET")
 
     if not expected_secret or len(expected_secret) < 32:
+
         raise HTTPException(
             status_code=503,
             detail="Administrator bootstrap is not configured."
@@ -893,6 +998,7 @@ def blaze_bootstrap(
         x_blaze_bootstrap_secret,
         expected_secret
     ):
+
         raise HTTPException(
             status_code=403,
             detail="Invalid bootstrap authorization."
@@ -910,6 +1016,7 @@ def blaze_bootstrap(
         """).fetchone()["total"]
 
         if count > 0:
+
             raise HTTPException(
                 status_code=403,
                 detail="BLAZE administrator setup has already been completed."
@@ -952,6 +1059,7 @@ def blaze_login(request: AdminLoginRequest):
     email = str(request.email).strip().lower()
 
     with get_db_connection() as conn:
+
         admin = conn.execute("""
             SELECT id, email, display_name, password_hash, role, is_active
             FROM blaze_admins
@@ -962,12 +1070,14 @@ def blaze_login(request: AdminLoginRequest):
         request.password,
         admin["password_hash"]
     ):
+
         raise HTTPException(
             status_code=401,
             detail="Incorrect administrator email or password."
         )
 
     if not admin["is_active"]:
+
         raise HTTPException(
             status_code=403,
             detail="This administrator account is inactive."
@@ -1039,6 +1149,16 @@ def blaze_dashboard(
             FROM users WHERE account_status = 'suspended'
         """).fetchone()["count"]
 
+        revoked = conn.execute("""
+            SELECT COUNT(*) AS count
+            FROM users WHERE account_status = 'revoked'
+        """).fetchone()["count"]
+
+        disabled = conn.execute("""
+            SELECT COUNT(*) AS count
+            FROM users WHERE account_status = 'disabled'
+        """).fetchone()["count"]
+
         active = conn.execute("""
             SELECT COUNT(*) AS count
             FROM users WHERE account_status = 'active'
@@ -1063,6 +1183,8 @@ def blaze_dashboard(
             "active_users": active,
             "blocked_users": blocked,
             "suspended_users": suspended,
+            "revoked_users": revoked,
+            "disabled_users": disabled,
             "active_administrators": admin_count,
             "active_sessions": active_sessions
         }
@@ -1093,6 +1215,10 @@ def blaze_list_users(
                 is_verified,
                 account_status,
                 restricted_features,
+                restriction_reason,
+                restriction_message,
+                restricted_at,
+                restriction_expires_at,
                 created_at
             FROM users
             WHERE email ILIKE %s
@@ -1135,13 +1261,23 @@ def blaze_get_user(
 
         user = conn.execute("""
             SELECT
-                id, email, display_name, is_verified,
-                account_status, restricted_features, created_at
+                id,
+                email,
+                display_name,
+                is_verified,
+                account_status,
+                restricted_features,
+                restriction_reason,
+                restriction_message,
+                restricted_at,
+                restriction_expires_at,
+                created_at
             FROM users
             WHERE id = %s
         """, (user_id,)).fetchone()
 
         if user:
+
             session_stats = conn.execute("""
                 SELECT
                     COUNT(*) FILTER (
@@ -1153,10 +1289,12 @@ def blaze_get_user(
                 FROM user_sessions
                 WHERE user_id = %s
             """, (user_id,)).fetchone()
+
         else:
             session_stats = None
 
     if not user:
+
         raise HTTPException(
             status_code=404,
             detail="User not found."
@@ -1189,6 +1327,7 @@ def blaze_revoke_user_sessions(
         """, (user_id,)).fetchone()
 
         if not user:
+
             raise HTTPException(
                 status_code=404,
                 detail="User not found."
@@ -1223,15 +1362,52 @@ def blaze_revoke_user_sessions(
 
 
 # ==================================================
-# BLAZE BLOCK / SUSPEND / RESTORE
+# BLAZE ACCOUNT STATUS MANAGEMENT
 # ==================================================
 
 def change_account_status(
     user_id,
     status,
-    reason,
+    request,
     admin
 ):
+
+    if status not in ACCOUNT_STATUSES:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid account status."
+        )
+
+    if status == "active":
+
+        reason = None
+        message = None
+        restricted_at = None
+        expires_at = None
+
+    else:
+
+        reason = request.reason.strip()
+        message = request.message.strip()
+        restricted_at = datetime.now(timezone.utc)
+        expires_at = request.expires_at
+
+        if expires_at:
+
+            if expires_at.tzinfo is None:
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="Expiry date must include a timezone."
+                )
+
+            if expires_at <= restricted_at:
+
+                raise HTTPException(
+                    status_code=400,
+                    detail="Restriction expiry must be in the future."
+                )
 
     with get_db_connection() as conn:
 
@@ -1239,9 +1415,11 @@ def change_account_status(
             SELECT id, account_status
             FROM users
             WHERE id = %s
+            FOR UPDATE
         """, (user_id,)).fetchone()
 
         if not user:
+
             raise HTTPException(
                 status_code=404,
                 detail="User not found."
@@ -1249,25 +1427,20 @@ def change_account_status(
 
         conn.execute("""
             UPDATE users
-            SET account_status = %s
+            SET account_status = %s,
+                restriction_reason = %s,
+                restriction_message = %s,
+                restricted_at = %s,
+                restriction_expires_at = %s
             WHERE id = %s
         """, (
             status,
+            reason,
+            message,
+            restricted_at,
+            expires_at,
             user_id
         ))
-
-        revoked_count = 0
-
-        if status in ("blocked", "suspended"):
-
-            result = conn.execute("""
-                UPDATE user_sessions
-                SET revoked_at = CURRENT_TIMESTAMP
-                WHERE user_id = %s
-                AND revoked_at IS NULL
-            """, (user_id,))
-
-            revoked_count = result.rowcount
 
         write_admin_log(
             conn,
@@ -1276,9 +1449,10 @@ def change_account_status(
             user_id,
             {
                 "reason": reason,
+                "message": message,
                 "previous_status": user["account_status"],
                 "new_status": status,
-                "revoked_sessions": revoked_count
+                "expires_at": serialize_datetime(expires_at)
             }
         )
 
@@ -1286,7 +1460,10 @@ def change_account_status(
         "success": True,
         "user_id": user_id,
         "account_status": status,
-        "revoked_sessions": revoked_count
+        "restriction_reason": reason,
+        "restriction_message": message,
+        "restricted_at": serialize_datetime(restricted_at),
+        "restriction_expires_at": serialize_datetime(expires_at)
     }
 
 
@@ -1298,7 +1475,10 @@ def blaze_block_user(
 ):
 
     return change_account_status(
-        user_id, "blocked", request.reason, admin
+        user_id,
+        "blocked",
+        request,
+        admin
     )
 
 
@@ -1310,7 +1490,40 @@ def blaze_suspend_user(
 ):
 
     return change_account_status(
-        user_id, "suspended", request.reason, admin
+        user_id,
+        "suspended",
+        request,
+        admin
+    )
+
+
+@app.post("/blaze/users/{user_id}/revoke-access")
+def blaze_revoke_user_access(
+    user_id: str,
+    request: AccountActionRequest,
+    admin=Depends(require_admin_permission("users.block"))
+):
+
+    return change_account_status(
+        user_id,
+        "revoked",
+        request,
+        admin
+    )
+
+
+@app.post("/blaze/users/{user_id}/disable")
+def blaze_disable_user(
+    user_id: str,
+    request: AccountActionRequest,
+    admin=Depends(require_admin_permission("users.block"))
+):
+
+    return change_account_status(
+        user_id,
+        "disabled",
+        request,
+        admin
     )
 
 
@@ -1322,7 +1535,10 @@ def blaze_restore_user(
 ):
 
     return change_account_status(
-        user_id, "active", request.reason, admin
+        user_id,
+        "active",
+        request,
+        admin
     )
 
 
@@ -1340,6 +1556,7 @@ def blaze_set_restriction(
     feature = request.feature.strip()
 
     if feature not in ALLOWED_FEATURES:
+
         raise HTTPException(
             status_code=400,
             detail={
@@ -1357,6 +1574,7 @@ def blaze_set_restriction(
         """, (user_id,)).fetchone()
 
         if not user:
+
             raise HTTPException(
                 status_code=404,
                 detail="User not found."
@@ -1365,9 +1583,12 @@ def blaze_set_restriction(
         restrictions = user["restricted_features"] or []
 
         if request.restricted:
+
             if feature not in restrictions:
                 restrictions.append(feature)
+
         else:
+
             restrictions = [
                 item for item in restrictions
                 if item != feature
@@ -1466,7 +1687,9 @@ def send_email(to_email, subject, html):
     )
 
     if not response.ok:
+
         print("EMAIL SERVICE ERROR:", response.status_code)
+
         raise RuntimeError("Email could not be sent.")
 
 
@@ -1519,6 +1742,7 @@ def signup(request: SignupRequest):
     display_name = request.display_name.strip()
 
     if len(display_name) < 2:
+
         raise HTTPException(
             status_code=400,
             detail="Please enter a valid display name."
@@ -1536,6 +1760,7 @@ def signup(request: SignupRequest):
         """, (email,)).fetchone()
 
         if existing:
+
             raise HTTPException(
                 status_code=409,
                 detail="An account with this email already exists."
@@ -1566,9 +1791,11 @@ def signup(request: SignupRequest):
         ))
 
     try:
+
         send_verification_email(email, verification_token)
 
     except Exception:
+
         print("VERIFICATION EMAIL COULD NOT BE SENT.")
 
         raise HTTPException(
@@ -1590,6 +1817,7 @@ def signup(request: SignupRequest):
 def verify_email(token: str = Query(...)):
 
     if len(token) > 500:
+
         raise HTTPException(
             status_code=400,
             detail="Invalid verification link."
@@ -1607,6 +1835,7 @@ def verify_email(token: str = Query(...)):
         """, (hash_token(token),)).fetchone()
 
         if not record:
+
             raise HTTPException(
                 status_code=400,
                 detail="This verification link is invalid or expired."
@@ -1631,7 +1860,7 @@ def verify_email(token: str = Query(...)):
 
 
 # ==================================================
-# USER LOGIN — PERSISTENT SESSION
+# USER LOGIN
 # ==================================================
 
 @app.post("/auth/login")
@@ -1643,8 +1872,17 @@ def login(request: LoginRequest):
 
         user = conn.execute("""
             SELECT
-                id, email, display_name,
-                password_hash, is_verified, account_status
+                id,
+                email,
+                display_name,
+                password_hash,
+                is_verified,
+                account_status,
+                restricted_features,
+                restriction_reason,
+                restriction_message,
+                restricted_at,
+                restriction_expires_at
             FROM users
             WHERE email = %s
         """, (email,)).fetchone()
@@ -1653,24 +1891,14 @@ def login(request: LoginRequest):
             request.password,
             user["password_hash"]
         ):
+
             raise HTTPException(
                 status_code=401,
                 detail="Incorrect email or password."
             )
 
-        if user["account_status"] == "blocked":
-            raise HTTPException(
-                status_code=403,
-                detail="Your AURA account has been blocked."
-            )
-
-        if user["account_status"] == "suspended":
-            raise HTTPException(
-                status_code=403,
-                detail="Your AURA account is temporarily suspended."
-            )
-
         if not user["is_verified"]:
+
             raise HTTPException(
                 status_code=403,
                 detail="Please verify your email before logging in."
@@ -1690,7 +1918,17 @@ def login(request: LoginRequest):
         "user": {
             "id": user["id"],
             "email": user["email"],
-            "display_name": user["display_name"]
+            "display_name": user["display_name"],
+            "account_status": user["account_status"],
+            "restricted_features": user["restricted_features"],
+            "restriction_reason": user["restriction_reason"],
+            "restriction_message": user["restriction_message"],
+            "restricted_at": serialize_datetime(
+                user["restricted_at"]
+            ),
+            "restriction_expires_at": serialize_datetime(
+                user["restriction_expires_at"]
+            )
         }
     }
 
@@ -1700,7 +1938,7 @@ def login(request: LoginRequest):
 # ==================================================
 
 @app.get("/auth/me")
-def get_me(user=Depends(get_current_user)):
+def get_me(user=Depends(get_authenticated_user)):
 
     return {
         "success": True,
@@ -1709,7 +1947,15 @@ def get_me(user=Depends(get_current_user)):
             "email": user["email"],
             "display_name": user["display_name"],
             "account_status": user["account_status"],
-            "restricted_features": user["restricted_features"]
+            "restricted_features": user["restricted_features"],
+            "restriction_reason": user["restriction_reason"],
+            "restriction_message": user["restriction_message"],
+            "restricted_at": serialize_datetime(
+                user["restricted_at"]
+            ),
+            "restriction_expires_at": serialize_datetime(
+                user["restriction_expires_at"]
+            )
         }
     }
 
@@ -1758,9 +2004,11 @@ def forgot_password(request: ForgotPasswordRequest):
     if user and reset_token:
 
         try:
+
             send_password_reset_email(email, reset_token)
 
         except Exception:
+
             print("PASSWORD RESET EMAIL COULD NOT BE SENT.")
 
     return {
@@ -1770,7 +2018,7 @@ def forgot_password(request: ForgotPasswordRequest):
 
 
 # ==================================================
-# RESET PASSWORD — REVOKE ALL OLD SESSIONS
+# RESET PASSWORD
 # ==================================================
 
 @app.post("/auth/reset-password")
@@ -1788,6 +2036,7 @@ def reset_password(request: ResetPasswordRequest):
         """, (hash_token(request.token),)).fetchone()
 
         if not record:
+
             raise HTTPException(
                 status_code=400,
                 detail="This password reset link is invalid or expired."
@@ -1866,7 +2115,9 @@ def search_web(query):
         return results
 
     except requests.RequestException as error:
+
         print("WEB SEARCH ERROR:", str(error))
+
         return []
 
 
@@ -1890,12 +2141,15 @@ def upload_video(
     mime_type = (file.content_type or "").lower()
 
     if mime_type not in ALLOWED_VIDEO_TYPES:
+
         raise HTTPException(
             status_code=400,
             detail="Unsupported video format."
         )
 
-    suffix = os.path.splitext(file.filename or "video.mp4")[1] or ".mp4"
+    suffix = os.path.splitext(
+        file.filename or "video.mp4"
+    )[1] or ".mp4"
 
     temporary_path = None
 
@@ -1920,6 +2174,7 @@ def upload_video(
                 total_size += len(chunk)
 
                 if total_size > MAX_VIDEO_SIZE:
+
                     raise HTTPException(
                         status_code=413,
                         detail="Video must be 100 MB or smaller."
@@ -1928,12 +2183,15 @@ def upload_video(
                 temporary_file.write(chunk)
 
         if total_size == 0:
+
             raise HTTPException(
                 status_code=400,
                 detail="The video is empty."
             )
 
-        uploaded_file = client.files.upload(file=temporary_path)
+        uploaded_file = client.files.upload(
+            file=temporary_path
+        )
 
         start_time = time.time()
 
@@ -1949,12 +2207,14 @@ def upload_video(
                 break
 
             if state_name == "FAILED":
+
                 raise HTTPException(
                     status_code=500,
                     detail="Gemini could not process this video."
                 )
 
             if time.time() - start_time > 240:
+
                 raise HTTPException(
                     status_code=504,
                     detail="Video processing took too long."
@@ -2009,7 +2269,9 @@ def upload_video(
         raise
 
     except Exception as error:
+
         print("VIDEO UPLOAD ERROR:", str(error))
+
         raise HTTPException(
             status_code=500,
             detail="Video upload failed. Please try again."
@@ -2049,6 +2311,7 @@ def chat(
         and not request.images
         and not request.video_ids
     ):
+
         raise HTTPException(
             status_code=400,
             detail="Enter a message or upload media."
@@ -2058,12 +2321,14 @@ def chat(
     images_to_process = list(request.images)
 
     if request.image_base64:
+
         images_to_process.insert(0, {
             "image_base64": request.image_base64,
             "image_mime_type": request.image_mime_type
         })
 
     if len(images_to_process) > 5:
+
         raise HTTPException(
             status_code=400,
             detail="You can upload a maximum of 5 images."
@@ -2075,12 +2340,14 @@ def chat(
         image_data = image.get("image_base64", "")
 
         if mime_type not in ALLOWED_IMAGE_TYPES:
+
             raise HTTPException(
                 status_code=400,
                 detail="Unsupported image type."
             )
 
         if len(image_data) > 14_000_000:
+
             raise HTTPException(
                 status_code=413,
                 detail="One of the images is too large."
@@ -2094,6 +2361,7 @@ def chat(
             )
 
             if len(image_bytes) > MAX_IMAGE_SIZE:
+
                 raise HTTPException(
                     status_code=413,
                     detail="Each image must be 10 MB or smaller."
@@ -2107,12 +2375,14 @@ def chat(
             )
 
         except (binascii.Error, ValueError):
+
             raise HTTPException(
                 status_code=400,
                 detail="Invalid image data."
             )
 
     if len(request.video_ids) > 2:
+
         raise HTTPException(
             status_code=400,
             detail="You can upload a maximum of 2 videos."
@@ -2139,12 +2409,14 @@ def chat(
             )).fetchall()
 
         if len(video_rows) != len(video_ids):
+
             raise HTTPException(
                 status_code=404,
                 detail="One or more videos could not be found."
             )
 
         for video in video_rows:
+
             video_parts.append(
                 types.Part.from_uri(
                     file_uri=video["gemini_file_uri"],
@@ -2156,8 +2428,10 @@ def chat(
 
         if video_parts and image_parts:
             question = "Please analyse the uploaded images and videos."
+
         elif video_parts:
             question = "Please describe and analyse this video."
+
         else:
             question = "Please describe these images."
 
@@ -2184,7 +2458,11 @@ def chat(
         or any(term in question_lower for term in search_terms)
     )
 
-    search_results = search_web(question) if should_search else []
+    search_results = (
+        search_web(question)
+        if should_search
+        else []
+    )
 
     user_message = question
 
@@ -2203,7 +2481,10 @@ def chat(
         )
 
     sources = [
-        {"title": item["title"], "url": item["url"]}
+        {
+            "title": item["title"],
+            "url": item["url"]
+        }
         for item in search_results
     ]
 
@@ -2233,6 +2514,7 @@ def chat(
     conversation_contents = []
 
     for row in rows:
+
         conversation_contents.append({
             "role": row["role"],
             "parts": [{"text": row["content"]}]
@@ -2258,7 +2540,10 @@ def chat(
                 )
             )
 
-            answer = response.text or "I couldn't generate a response."
+            answer = (
+                response.text
+                or "I couldn't generate a response."
+            )
 
             with get_db_connection() as conn:
 
@@ -2327,6 +2612,7 @@ def chat(
                 raise
 
             if attempt == 2:
+
                 raise HTTPException(
                     status_code=503,
                     detail="Gemini is experiencing high demand."
@@ -2349,6 +2635,7 @@ def edit_message(
     content = request.content.strip()
 
     if not content:
+
         raise HTTPException(
             status_code=400,
             detail="Message cannot be empty."
@@ -2370,6 +2657,7 @@ def edit_message(
         )).fetchone()
 
         if not result:
+
             raise HTTPException(
                 status_code=404,
                 detail="Message not found or cannot be edited."
@@ -2384,7 +2672,10 @@ def edit_message(
             result["conversation_id"]
         ))
 
-    return {"success": True, "message": result}
+    return {
+        "success": True,
+        "message": result
+    }
 
 
 # ==================================================
@@ -2409,6 +2700,7 @@ def delete_message(
         )).fetchone()
 
         if not result:
+
             raise HTTPException(
                 status_code=404,
                 detail="Message not found."
@@ -2446,7 +2738,9 @@ def get_history(user=Depends(get_current_user)):
             LIMIT 50
         """, (user["id"],)).fetchall()
 
-    return {"conversations": conversations}
+    return {
+        "conversations": conversations
+    }
 
 
 @app.get("/history/{conversation_id}")
@@ -2455,7 +2749,10 @@ def get_conversation(
     user=Depends(get_current_user)
 ):
 
-    validate_user_and_conversation(user["id"], conversation_id)
+    validate_user_and_conversation(
+        user["id"],
+        conversation_id
+    )
 
     with get_db_connection() as conn:
 
@@ -2469,6 +2766,7 @@ def get_conversation(
         )).fetchone()
 
         if not conversation:
+
             raise HTTPException(
                 status_code=404,
                 detail="Conversation not found."
@@ -2510,7 +2808,10 @@ def delete_conversation(
     user=Depends(get_current_user)
 ):
 
-    validate_user_and_conversation(user["id"], conversation_id)
+    validate_user_and_conversation(
+        user["id"],
+        conversation_id
+    )
 
     with get_db_connection() as conn:
 
@@ -2523,6 +2824,7 @@ def delete_conversation(
         ))
 
         if result.rowcount == 0:
+
             raise HTTPException(
                 status_code=404,
                 detail="Conversation not found."
@@ -2557,35 +2859,42 @@ def save_recording(
     ]
 
     if request.mime_type not in allowed_audio_types:
+
         raise HTTPException(
             status_code=400,
             detail="Unsupported audio format."
         )
 
     if len(request.audio_base64) > 21_000_000:
+
         raise HTTPException(
             status_code=413,
             detail="Recording is too large."
         )
 
     try:
+
         audio_bytes = base64.b64decode(
             request.audio_base64,
             validate=True
         )
+
     except (binascii.Error, ValueError):
+
         raise HTTPException(
             status_code=400,
             detail="Invalid audio data."
         )
 
     if not audio_bytes:
+
         raise HTTPException(
             status_code=400,
             detail="The recording is empty."
         )
 
     if len(audio_bytes) > 15 * 1024 * 1024:
+
         raise HTTPException(
             status_code=413,
             detail="Recording must be 15 MB or smaller."
@@ -2650,6 +2959,7 @@ def get_recording(
         )).fetchone()
 
     if not recording:
+
         raise HTTPException(
             status_code=404,
             detail="Recording not found."
@@ -2683,6 +2993,7 @@ def delete_recording(
         ))
 
         if result.rowcount == 0:
+
             raise HTTPException(
                 status_code=404,
                 detail="Recording not found."
