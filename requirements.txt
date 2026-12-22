@@ -1,8 +1,9 @@
-
 fastapi
 uvicorn
 google-genai
 requests
 psycopg[binary]
 python-multipart
-
+pwdlib[argon2]
+PyJWT
+email-validator
