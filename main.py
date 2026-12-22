@@ -1,4 +1,3 @@
-
 import os
 import time
 import base64
@@ -46,10 +45,7 @@ MAX_VIDEO_SIZE = 100 * 1024 * 1024
 
 JWT_ALGORITHM = "HS256"
 
-# AURA access tokens are short-lived.
 ACCESS_TOKEN_MINUTES = 15
-
-# BLAZE administrator tokens remain 8 hours.
 ADMIN_TOKEN_MINUTES = 60 * 8
 
 EMAIL_VERIFICATION_MINUTES = 60 * 24
@@ -66,27 +62,17 @@ ALLOWED_VIDEO_TYPES = [
 
 ADMIN_ROLES = {
     "super_admin": {
-        "users.read",
-        "users.block",
-        "users.suspend",
-        "users.restore",
-        "users.restrict",
-        "users.sessions",
-        "admins.read",
-        "logs.read"
+        "users.read", "users.block", "users.suspend",
+        "users.restore", "users.restrict", "users.sessions",
+        "admins.read", "logs.read"
     },
     "admin": {
-        "users.read",
-        "users.block",
-        "users.suspend",
-        "users.restore",
-        "users.restrict",
-        "users.sessions",
+        "users.read", "users.block", "users.suspend",
+        "users.restore", "users.restrict", "users.sessions",
         "logs.read"
     },
     "support": {
-        "users.read",
-        "users.restore"
+        "users.read", "users.restore"
     }
 }
 
@@ -166,9 +152,6 @@ def setup_database():
             JSONB NOT NULL DEFAULT '[]'::jsonb
         """)
 
-        # Persistent AURA sessions.
-        # Refresh tokens are stored as hashes, never plaintext.
-        # Sessions have no automatic expiry.
         conn.execute("""
             CREATE TABLE IF NOT EXISTS user_sessions (
                 id TEXT PRIMARY KEY,
@@ -656,15 +639,17 @@ def validate_user_and_conversation(user_id, conversation_id):
 
 
 # ==================================================
-# AURA REFRESH TOKEN
+# AURA REFRESH TOKEN — CORRECTED
 # ==================================================
 
 @app.post("/auth/refresh")
 def refresh_user_session(request: RefreshTokenRequest):
 
     token_hash = hash_refresh_token(request.refresh_token)
-
     new_refresh_token = create_refresh_token()
+
+    account_error = None
+    new_access_token = None
 
     with get_db_connection() as conn:
 
@@ -682,12 +667,14 @@ def refresh_user_session(request: RefreshTokenRequest):
         """, (token_hash,)).fetchone()
 
         if not session:
-            raise HTTPException(
-                status_code=401,
-                detail="SESSION_REVOKED"
+
+            account_error = (
+                401,
+                "SESSION_REVOKED"
             )
 
-        if session["account_status"] != "active":
+        elif session["account_status"] != "active":
+
             conn.execute("""
                 UPDATE user_sessions
                 SET revoked_at = CURRENT_TIMESTAMP
@@ -695,12 +682,13 @@ def refresh_user_session(request: RefreshTokenRequest):
                 AND revoked_at IS NULL
             """, (session["id"],))
 
-            raise HTTPException(
-                status_code=403,
-                detail="Your AURA account is not active."
+            account_error = (
+                403,
+                "Your AURA account is not active."
             )
 
-        if not session["is_verified"]:
+        elif not session["is_verified"]:
+
             conn.execute("""
                 UPDATE user_sessions
                 SET revoked_at = CURRENT_TIMESTAMP
@@ -708,24 +696,33 @@ def refresh_user_session(request: RefreshTokenRequest):
                 AND revoked_at IS NULL
             """, (session["id"],))
 
-            raise HTTPException(
-                status_code=403,
-                detail="Please verify your email address."
+            account_error = (
+                403,
+                "Please verify your email address."
             )
 
-        conn.execute("""
-            UPDATE user_sessions
-            SET refresh_token_hash = %s,
-                last_used_at = CURRENT_TIMESTAMP
-            WHERE id = %s
-        """, (
-            hash_refresh_token(new_refresh_token),
-            session["id"]
-        ))
+        else:
 
-        new_access_token = create_access_token(
-            session["user_id"],
-            session["id"]
+            conn.execute("""
+                UPDATE user_sessions
+                SET refresh_token_hash = %s,
+                    last_used_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+            """, (
+                hash_refresh_token(new_refresh_token),
+                session["id"]
+            ))
+
+            new_access_token = create_access_token(
+                session["user_id"],
+                session["id"]
+            )
+
+    # The transaction has committed before errors are raised.
+    if account_error:
+        raise HTTPException(
+            status_code=account_error[0],
+            detail=account_error[1]
         )
 
     return {
@@ -1261,8 +1258,6 @@ def change_account_status(
 
         revoked_count = 0
 
-        # Blocking or suspending also revokes every active session.
-        # Restoring an account does not restore old sessions.
         if status in ("blocked", "suspended"):
 
             result = conn.execute("""
@@ -1441,6 +1436,7 @@ def blaze_get_logs(
         "success": True,
         "logs": logs
     }
+
 
 # ==================================================
 # EMAIL
@@ -1813,7 +1809,6 @@ def reset_password(request: ResetPasswordRequest):
             AND used_at IS NULL
         """, (record["user_id"],))
 
-        # Revoke every existing AURA session.
         conn.execute("""
             UPDATE user_sessions
             SET revoked_at = CURRENT_TIMESTAMP
@@ -1825,7 +1820,8 @@ def reset_password(request: ResetPasswordRequest):
         "success": True,
         "message": "Your password has been changed. Please log in again."
     }
-    
+
+
 # ==================================================
 # WEB SEARCH
 # ==================================================
@@ -2725,4 +2721,3 @@ def health():
             status_code=503,
             detail="Database unavailable."
         )
-
