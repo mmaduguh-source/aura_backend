@@ -45,7 +45,11 @@ MAX_IMAGE_SIZE = 10 * 1024 * 1024
 MAX_VIDEO_SIZE = 100 * 1024 * 1024
 
 JWT_ALGORITHM = "HS256"
-ACCESS_TOKEN_MINUTES = 60 * 24 * 7
+
+# AURA access tokens are short-lived.
+ACCESS_TOKEN_MINUTES = 15
+
+# BLAZE administrator tokens remain 8 hours.
 ADMIN_TOKEN_MINUTES = 60 * 8
 
 EMAIL_VERIFICATION_MINUTES = 60 * 24
@@ -67,6 +71,7 @@ ADMIN_ROLES = {
         "users.suspend",
         "users.restore",
         "users.restrict",
+        "users.sessions",
         "admins.read",
         "logs.read"
     },
@@ -76,6 +81,7 @@ ADMIN_ROLES = {
         "users.suspend",
         "users.restore",
         "users.restrict",
+        "users.sessions",
         "logs.read"
     },
     "support": {
@@ -119,6 +125,16 @@ def hash_token(token):
     ).hexdigest()
 
 
+def create_refresh_token():
+    return secrets.token_urlsafe(64)
+
+
+def hash_refresh_token(token):
+    return hashlib.sha256(
+        token.encode("utf-8")
+    ).hexdigest()
+
+
 # ==================================================
 # DATABASE
 # ==================================================
@@ -148,6 +164,35 @@ def setup_database():
             ALTER TABLE users
             ADD COLUMN IF NOT EXISTS restricted_features
             JSONB NOT NULL DEFAULT '[]'::jsonb
+        """)
+
+        # Persistent AURA sessions.
+        # Refresh tokens are stored as hashes, never plaintext.
+        # Sessions have no automatic expiry.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_sessions (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL
+                    REFERENCES users(id) ON DELETE CASCADE,
+                refresh_token_hash TEXT NOT NULL UNIQUE,
+                created_at TIMESTAMPTZ
+                    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_used_at TIMESTAMPTZ
+                    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                revoked_at TIMESTAMPTZ
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_user_sessions_user_id
+            ON user_sessions(user_id)
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_user_sessions_active
+            ON user_sessions(user_id, revoked_at)
         """)
 
         conn.execute("""
@@ -347,7 +392,7 @@ Do not use a user's name or nickname unless they ask
 or it is relevant to the conversation.
 
 Never use asterisks for emphasis or formatting.
-Do not use **bold**, *italic*, or asterisk-based bullet points.
+Never use **bold**, *italic*, or asterisk-based bullet points.
 
 When emphasis is genuinely necessary, use double quotation marks.
 
@@ -382,6 +427,10 @@ class SignupRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=128)
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str = Field(min_length=40, max_length=500)
 
 
 class ForgotPasswordRequest(BaseModel):
@@ -438,13 +487,14 @@ class FeatureRestrictionRequest(BaseModel):
 # USER AUTHENTICATION
 # ==================================================
 
-def create_access_token(user_id):
+def create_access_token(user_id, session_id):
 
     now = datetime.now(timezone.utc)
 
     payload = {
         "sub": user_id,
         "type": "aura_user",
+        "sid": session_id,
         "iat": now,
         "exp": now + timedelta(minutes=ACCESS_TOKEN_MINUTES)
     }
@@ -454,6 +504,32 @@ def create_access_token(user_id):
         get_jwt_secret(),
         algorithm=JWT_ALGORITHM
     )
+
+
+def create_user_session(conn, user_id):
+
+    session_id = str(uuid.uuid4())
+    refresh_token = create_refresh_token()
+
+    conn.execute("""
+        INSERT INTO user_sessions (
+            id,
+            user_id,
+            refresh_token_hash
+        )
+        VALUES (%s, %s, %s)
+    """, (
+        session_id,
+        user_id,
+        hash_refresh_token(refresh_token)
+    ))
+
+    access_token = create_access_token(
+        user_id,
+        session_id
+    )
+
+    return access_token, refresh_token
 
 
 def get_current_user(
@@ -468,8 +544,13 @@ def get_current_user(
         )
 
         user_id = payload.get("sub")
+        session_id = payload.get("sid")
 
-        if not user_id or payload.get("type") != "aura_user":
+        if (
+            not user_id
+            or not session_id
+            or payload.get("type") != "aura_user"
+        ):
             raise HTTPException(
                 status_code=401,
                 detail="Invalid authentication token."
@@ -478,7 +559,7 @@ def get_current_user(
     except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=401,
-            detail="Your session has expired. Please log in again."
+            detail="ACCESS_TOKEN_EXPIRED"
         )
 
     except jwt.InvalidTokenError:
@@ -488,6 +569,24 @@ def get_current_user(
         )
 
     with get_db_connection() as conn:
+
+        session = conn.execute("""
+            SELECT id
+            FROM user_sessions
+            WHERE id = %s
+            AND user_id = %s
+            AND revoked_at IS NULL
+        """, (
+            session_id,
+            user_id
+        )).fetchone()
+
+        if not session:
+            raise HTTPException(
+                status_code=401,
+                detail="SESSION_REVOKED"
+            )
+
         user = conn.execute("""
             SELECT
                 id, email, display_name, is_verified,
@@ -519,6 +618,8 @@ def get_current_user(
             status_code=403,
             detail="Please verify your email address."
         )
+
+    user["session_id"] = session_id
 
     return user
 
@@ -552,6 +653,114 @@ def validate_user_and_conversation(user_id, conversation_id):
         )
 
     validate_conversation_id(conversation_id)
+
+
+# ==================================================
+# AURA REFRESH TOKEN
+# ==================================================
+
+@app.post("/auth/refresh")
+def refresh_user_session(request: RefreshTokenRequest):
+
+    token_hash = hash_refresh_token(request.refresh_token)
+
+    new_refresh_token = create_refresh_token()
+
+    with get_db_connection() as conn:
+
+        session = conn.execute("""
+            SELECT
+                s.id,
+                s.user_id,
+                u.account_status,
+                u.is_verified
+            FROM user_sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.refresh_token_hash = %s
+            AND s.revoked_at IS NULL
+            FOR UPDATE OF s
+        """, (token_hash,)).fetchone()
+
+        if not session:
+            raise HTTPException(
+                status_code=401,
+                detail="SESSION_REVOKED"
+            )
+
+        if session["account_status"] != "active":
+            conn.execute("""
+                UPDATE user_sessions
+                SET revoked_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                AND revoked_at IS NULL
+            """, (session["id"],))
+
+            raise HTTPException(
+                status_code=403,
+                detail="Your AURA account is not active."
+            )
+
+        if not session["is_verified"]:
+            conn.execute("""
+                UPDATE user_sessions
+                SET revoked_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                AND revoked_at IS NULL
+            """, (session["id"],))
+
+            raise HTTPException(
+                status_code=403,
+                detail="Please verify your email address."
+            )
+
+        conn.execute("""
+            UPDATE user_sessions
+            SET refresh_token_hash = %s,
+                last_used_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+        """, (
+            hash_refresh_token(new_refresh_token),
+            session["id"]
+        ))
+
+        new_access_token = create_access_token(
+            session["user_id"],
+            session["id"]
+        )
+
+    return {
+        "success": True,
+        "access_token": new_access_token,
+        "refresh_token": new_refresh_token,
+        "token_type": "bearer",
+        "expires_in": ACCESS_TOKEN_MINUTES * 60
+    }
+
+
+# ==================================================
+# AURA LOGOUT
+# ==================================================
+
+@app.post("/auth/logout")
+def logout_user(user=Depends(get_current_user)):
+
+    with get_db_connection() as conn:
+
+        conn.execute("""
+            UPDATE user_sessions
+            SET revoked_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            AND user_id = %s
+            AND revoked_at IS NULL
+        """, (
+            user["session_id"],
+            user["id"]
+        ))
+
+    return {
+        "success": True,
+        "message": "You have been logged out."
+    }
 
 
 # ==================================================
@@ -696,7 +905,6 @@ def blaze_bootstrap(
 
     with get_db_connection() as conn:
 
-        # Prevent simultaneous first-admin creation.
         conn.execute("SELECT pg_advisory_xact_lock(7823419)")
 
         count = conn.execute("""
@@ -844,6 +1052,12 @@ def blaze_dashboard(
             FROM blaze_admins WHERE is_active = TRUE
         """).fetchone()["count"]
 
+        active_sessions = conn.execute("""
+            SELECT COUNT(*) AS count
+            FROM user_sessions
+            WHERE revoked_at IS NULL
+        """).fetchone()["count"]
+
     return {
         "success": True,
         "statistics": {
@@ -852,7 +1066,8 @@ def blaze_dashboard(
             "active_users": active,
             "blocked_users": blocked,
             "suspended_users": suspended,
-            "active_administrators": admin_count
+            "active_administrators": admin_count,
+            "active_sessions": active_sessions
         }
     }
 
@@ -929,6 +1144,21 @@ def blaze_get_user(
             WHERE id = %s
         """, (user_id,)).fetchone()
 
+        if user:
+            session_stats = conn.execute("""
+                SELECT
+                    COUNT(*) FILTER (
+                        WHERE revoked_at IS NULL
+                    ) AS active_sessions,
+                    COUNT(*) FILTER (
+                        WHERE revoked_at IS NOT NULL
+                    ) AS revoked_sessions
+                FROM user_sessions
+                WHERE user_id = %s
+            """, (user_id,)).fetchone()
+        else:
+            session_stats = None
+
     if not user:
         raise HTTPException(
             status_code=404,
@@ -937,7 +1167,61 @@ def blaze_get_user(
 
     return {
         "success": True,
-        "user": user
+        "user": user,
+        "sessions": session_stats
+    }
+
+
+# ==================================================
+# BLAZE REVOKE USER SESSIONS
+# ==================================================
+
+@app.post("/blaze/users/{user_id}/revoke-sessions")
+def blaze_revoke_user_sessions(
+    user_id: str,
+    request: AccountActionRequest,
+    admin=Depends(require_admin_permission("users.sessions"))
+):
+
+    with get_db_connection() as conn:
+
+        user = conn.execute("""
+            SELECT id
+            FROM users
+            WHERE id = %s
+        """, (user_id,)).fetchone()
+
+        if not user:
+            raise HTTPException(
+                status_code=404,
+                detail="User not found."
+            )
+
+        result = conn.execute("""
+            UPDATE user_sessions
+            SET revoked_at = CURRENT_TIMESTAMP
+            WHERE user_id = %s
+            AND revoked_at IS NULL
+        """, (user_id,))
+
+        revoked_count = result.rowcount
+
+        write_admin_log(
+            conn,
+            admin["id"],
+            "user_sessions_revoked",
+            user_id,
+            {
+                "reason": request.reason,
+                "revoked_sessions": revoked_count
+            }
+        )
+
+    return {
+        "success": True,
+        "user_id": user_id,
+        "revoked_sessions": revoked_count,
+        "message": "All active sessions for this user have been revoked."
     }
 
 
@@ -975,6 +1259,21 @@ def change_account_status(
             user_id
         ))
 
+        revoked_count = 0
+
+        # Blocking or suspending also revokes every active session.
+        # Restoring an account does not restore old sessions.
+        if status in ("blocked", "suspended"):
+
+            result = conn.execute("""
+                UPDATE user_sessions
+                SET revoked_at = CURRENT_TIMESTAMP
+                WHERE user_id = %s
+                AND revoked_at IS NULL
+            """, (user_id,))
+
+            revoked_count = result.rowcount
+
         write_admin_log(
             conn,
             admin["id"],
@@ -983,14 +1282,16 @@ def change_account_status(
             {
                 "reason": reason,
                 "previous_status": user["account_status"],
-                "new_status": status
+                "new_status": status,
+                "revoked_sessions": revoked_count
             }
         )
 
     return {
         "success": True,
         "user_id": user_id,
-        "account_status": status
+        "account_status": status,
+        "revoked_sessions": revoked_count
     }
 
 
@@ -1141,7 +1442,6 @@ def blaze_get_logs(
         "logs": logs
     }
 
-
 # ==================================================
 # EMAIL
 # ==================================================
@@ -1274,6 +1574,7 @@ def signup(request: SignupRequest):
 
     except Exception:
         print("VERIFICATION EMAIL COULD NOT BE SENT.")
+
         raise HTTPException(
             status_code=503,
             detail="Account created, but verification email could not be sent."
@@ -1306,6 +1607,7 @@ def verify_email(token: str = Query(...)):
             WHERE token_hash = %s
             AND used_at IS NULL
             AND expires_at > CURRENT_TIMESTAMP
+            FOR UPDATE
         """, (hash_token(token),)).fetchone()
 
         if not record:
@@ -1333,7 +1635,7 @@ def verify_email(token: str = Query(...)):
 
 
 # ==================================================
-# USER LOGIN
+# USER LOGIN — PERSISTENT SESSION
 # ==================================================
 
 @app.post("/auth/login")
@@ -1342,6 +1644,7 @@ def login(request: LoginRequest):
     email = str(request.email).strip().lower()
 
     with get_db_connection() as conn:
+
         user = conn.execute("""
             SELECT
                 id, email, display_name,
@@ -1350,36 +1653,42 @@ def login(request: LoginRequest):
             WHERE email = %s
         """, (email,)).fetchone()
 
-    if not user or not password_hash.verify(
-        request.password,
-        user["password_hash"]
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Incorrect email or password."
-        )
+        if not user or not password_hash.verify(
+            request.password,
+            user["password_hash"]
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Incorrect email or password."
+            )
 
-    if user["account_status"] == "blocked":
-        raise HTTPException(
-            status_code=403,
-            detail="Your AURA account has been blocked."
-        )
+        if user["account_status"] == "blocked":
+            raise HTTPException(
+                status_code=403,
+                detail="Your AURA account has been blocked."
+            )
 
-    if user["account_status"] == "suspended":
-        raise HTTPException(
-            status_code=403,
-            detail="Your AURA account is temporarily suspended."
-        )
+        if user["account_status"] == "suspended":
+            raise HTTPException(
+                status_code=403,
+                detail="Your AURA account is temporarily suspended."
+            )
 
-    if not user["is_verified"]:
-        raise HTTPException(
-            status_code=403,
-            detail="Please verify your email before logging in."
+        if not user["is_verified"]:
+            raise HTTPException(
+                status_code=403,
+                detail="Please verify your email before logging in."
+            )
+
+        access_token, refresh_token = create_user_session(
+            conn,
+            user["id"]
         )
 
     return {
         "success": True,
-        "access_token": create_access_token(user["id"]),
+        "access_token": access_token,
+        "refresh_token": refresh_token,
         "token_type": "bearer",
         "expires_in": ACCESS_TOKEN_MINUTES * 60,
         "user": {
@@ -1451,8 +1760,10 @@ def forgot_password(request: ForgotPasswordRequest):
             ))
 
     if user and reset_token:
+
         try:
             send_password_reset_email(email, reset_token)
+
         except Exception:
             print("PASSWORD RESET EMAIL COULD NOT BE SENT.")
 
@@ -1463,7 +1774,7 @@ def forgot_password(request: ForgotPasswordRequest):
 
 
 # ==================================================
-# RESET PASSWORD
+# RESET PASSWORD — REVOKE ALL OLD SESSIONS
 # ==================================================
 
 @app.post("/auth/reset-password")
@@ -1477,6 +1788,7 @@ def reset_password(request: ResetPasswordRequest):
             WHERE token_hash = %s
             AND used_at IS NULL
             AND expires_at > CURRENT_TIMESTAMP
+            FOR UPDATE
         """, (hash_token(request.token),)).fetchone()
 
         if not record:
@@ -1497,15 +1809,23 @@ def reset_password(request: ResetPasswordRequest):
         conn.execute("""
             UPDATE password_reset_tokens
             SET used_at = CURRENT_TIMESTAMP
-            WHERE user_id = %s AND used_at IS NULL
+            WHERE user_id = %s
+            AND used_at IS NULL
+        """, (record["user_id"],))
+
+        # Revoke every existing AURA session.
+        conn.execute("""
+            UPDATE user_sessions
+            SET revoked_at = CURRENT_TIMESTAMP
+            WHERE user_id = %s
+            AND revoked_at IS NULL
         """, (record["user_id"],))
 
     return {
         "success": True,
-        "message": "Your password has been changed. Please log in."
+        "message": "Your password has been changed. Please log in again."
     }
-
-
+    
 # ==================================================
 # WEB SEARCH
 # ==================================================
@@ -2405,3 +2725,4 @@ def health():
             status_code=503,
             detail="Database unavailable."
         )
+
