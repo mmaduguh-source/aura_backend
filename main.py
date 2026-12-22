@@ -1,4 +1,3 @@
-
 import os
 import time
 import base64
@@ -6,9 +5,14 @@ import binascii
 import uuid
 import tempfile
 import json
+import secrets
+import hashlib
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 import requests
 import psycopg
+import jwt
 
 from psycopg.rows import dict_row
 
@@ -18,10 +22,14 @@ from fastapi import (
     Query,
     File,
     UploadFile,
-    Form
+    Form,
+    Depends,
+    Header
 )
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel, Field, EmailStr
+from pwdlib import PasswordHash
 
 from google import genai
 from google.genai import types
@@ -34,10 +42,19 @@ client = genai.Client(
     api_key=os.environ["GEMINI_API_KEY"]
 )
 
+password_hash = PasswordHash.recommended()
+bearer_scheme = HTTPBearer()
+
 MODEL_NAME = "gemini-3.5-flash-lite"
 
 MAX_IMAGE_SIZE = 10 * 1024 * 1024
 MAX_VIDEO_SIZE = 100 * 1024 * 1024
+
+JWT_ALGORITHM = "HS256"
+ACCESS_TOKEN_MINUTES = 60 * 24 * 7
+
+EMAIL_VERIFICATION_MINUTES = 60 * 24
+PASSWORD_RESET_MINUTES = 30
 
 ALLOWED_IMAGE_TYPES = [
     "image/jpeg",
@@ -56,19 +73,83 @@ ALLOWED_VIDEO_TYPES = [
 
 
 # --------------------------------------------------
-# DATABASE
+# CONFIGURATION
 # --------------------------------------------------
 
+def get_jwt_secret():
+
+    secret = os.environ.get("JWT_SECRET_KEY")
+
+    if not secret or len(secret) < 32:
+        raise RuntimeError(
+            "JWT_SECRET_KEY is missing or too short."
+        )
+
+    return secret
+
+
 def get_db_connection():
+
     return psycopg.connect(
         os.environ["DATABASE_URL"],
         row_factory=dict_row
     )
 
 
+# --------------------------------------------------
+# DATABASE
+# --------------------------------------------------
+
 def setup_database():
 
     with get_db_connection() as conn:
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS email_verification_tokens (
+                id BIGSERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id)
+                    ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                expires_at TIMESTAMPTZ NOT NULL,
+                used_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                id BIGSERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id)
+                    ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                expires_at TIMESTAMPTZ NOT NULL,
+                used_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_verification_tokens_user
+            ON email_verification_tokens(user_id)
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_reset_tokens_user
+            ON password_reset_tokens(user_id)
+        """)
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS user_memories (
@@ -173,6 +254,8 @@ def setup_database():
 
 @app.on_event("startup")
 def startup():
+
+    get_jwt_secret()
     setup_database()
 
 
@@ -250,6 +333,46 @@ in your response.
 # REQUEST MODELS
 # --------------------------------------------------
 
+class SignupRequest(BaseModel):
+
+    display_name: str = Field(
+        min_length=2,
+        max_length=80
+    )
+
+    email: EmailStr
+
+    password: str = Field(
+        min_length=10,
+        max_length=128
+    )
+
+
+class LoginRequest(BaseModel):
+
+    email: EmailStr
+
+    password: str = Field(
+        min_length=1,
+        max_length=128
+    )
+
+
+class ForgotPasswordRequest(BaseModel):
+
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+
+    token: str = Field(min_length=20, max_length=500)
+
+    new_password: str = Field(
+        min_length=10,
+        max_length=128
+    )
+
+
 class ChatRequest(BaseModel):
 
     message: str = ""
@@ -265,13 +388,11 @@ class ChatRequest(BaseModel):
         default_factory=list
     )
 
-    user_id: str = "anonymous"
     conversation_id: str = "default"
 
 
 class RecordingRequest(BaseModel):
 
-    user_id: str = "anonymous"
     conversation_id: str
 
     mime_type: str
@@ -286,11 +407,560 @@ class RecordingRequest(BaseModel):
 
 class EditMessageRequest(BaseModel):
 
-    user_id: str
     content: str = Field(
         min_length=1,
         max_length=20000
     )
+
+
+# --------------------------------------------------
+# AUTHENTICATION HELPERS
+# --------------------------------------------------
+
+def hash_token(token):
+
+    return hashlib.sha256(
+        token.encode("utf-8")
+    ).hexdigest()
+
+
+def create_access_token(user_id):
+
+    now = datetime.now(timezone.utc)
+
+    payload = {
+        "sub": user_id,
+        "iat": now,
+        "exp": now + timedelta(
+            minutes=ACCESS_TOKEN_MINUTES
+        )
+    }
+
+    return jwt.encode(
+        payload,
+        get_jwt_secret(),
+        algorithm=JWT_ALGORITHM
+    )
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(
+        bearer_scheme
+    )
+):
+
+    token = credentials.credentials
+
+    try:
+
+        payload = jwt.decode(
+            token,
+            get_jwt_secret(),
+            algorithms=[JWT_ALGORITHM]
+        )
+
+        user_id = payload.get("sub")
+
+        if not user_id:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid authentication token."
+            )
+
+    except jwt.ExpiredSignatureError:
+
+        raise HTTPException(
+            status_code=401,
+            detail="Your session has expired. Please log in again."
+        )
+
+    except jwt.InvalidTokenError:
+
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid authentication token."
+        )
+
+    with get_db_connection() as conn:
+
+        user = conn.execute("""
+            SELECT id, email, display_name, is_verified
+            FROM users
+            WHERE id = %s
+        """, (user_id,)).fetchone()
+
+    if not user:
+
+        raise HTTPException(
+            status_code=401,
+            detail="Account not found."
+        )
+
+    if not user["is_verified"]:
+
+        raise HTTPException(
+            status_code=403,
+            detail="Please verify your email address."
+        )
+
+    return user
+
+
+def validate_conversation_id(conversation_id):
+
+    if (
+        not conversation_id
+        or len(conversation_id) > 100
+    ):
+
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid conversation ID."
+        )
+
+
+# --------------------------------------------------
+# EMAIL
+# --------------------------------------------------
+
+def send_email(to_email, subject, html):
+
+    api_key = os.environ.get("RESEND_API_KEY")
+    from_email = os.environ.get("RESEND_FROM_EMAIL")
+
+    if not api_key or not from_email:
+
+        raise RuntimeError(
+            "Email service is not configured."
+        )
+
+    response = requests.post(
+        "https://api.resend.com/emails",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        },
+        json={
+            "from": from_email,
+            "to": [to_email],
+            "subject": subject,
+            "html": html
+        },
+        timeout=20
+    )
+
+    if not response.ok:
+
+        print(
+            "EMAIL SERVICE ERROR:",
+            response.status_code
+        )
+
+        raise RuntimeError(
+            "Email could not be sent."
+        )
+
+
+def send_verification_email(email, token):
+
+    verification_url = (
+        "https://aura-backend-zqgl.onrender.com"
+        "/auth/verify-email?token="
+        + quote(token)
+    )
+
+    html = f"""
+    <div style="font-family:Arial,sans-serif;max-width:500px;margin:auto">
+        <h2>Welcome to AURA</h2>
+        <p>Please verify your email address to activate your account.</p>
+        <p>
+            <a href="{verification_url}"
+               style="background:#008CFF;color:white;padding:12px 20px;
+               text-decoration:none;border-radius:8px">
+                Verify email
+            </a>
+        </p>
+        <p>This link expires in 24 hours.</p>
+        <p>If you did not create an AURA account, ignore this email.</p>
+    </div>
+    """
+
+    send_email(
+        email,
+        "Verify your AURA account",
+        html
+    )
+
+
+def send_password_reset_email(email, token):
+
+    reset_url = (
+        "https://aura-backend-zqgl.onrender.com"
+        "/auth/reset-password?token="
+        + quote(token)
+    )
+
+    html = f"""
+    <div style="font-family:Arial,sans-serif;max-width:500px;margin:auto">
+        <h2>AURA password reset</h2>
+        <p>A password reset was requested for your account.</p>
+        <p>
+            <a href="{reset_url}"
+               style="background:#008CFF;color:white;padding:12px 20px;
+               text-decoration:none;border-radius:8px">
+                Reset password
+            </a>
+        </p>
+        <p>This link expires in 30 minutes.</p>
+        <p>If you did not request this, ignore this email.</p>
+    </div>
+    """
+
+    send_email(
+        email,
+        "Reset your AURA password",
+        html
+    )
+
+
+# --------------------------------------------------
+# SIGN UP
+# --------------------------------------------------
+
+@app.post("/auth/signup")
+def signup(request: SignupRequest):
+
+    email = str(request.email).strip().lower()
+    display_name = request.display_name.strip()
+
+    if len(display_name) < 2:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a valid display name."
+        )
+
+    user_id = str(uuid.uuid4())
+
+    hashed_password = password_hash.hash(
+        request.password
+    )
+
+    verification_token = secrets.token_urlsafe(32)
+
+    token_hash = hash_token(
+        verification_token
+    )
+
+    with get_db_connection() as conn:
+
+        existing = conn.execute("""
+            SELECT id
+            FROM users
+            WHERE email = %s
+        """, (email,)).fetchone()
+
+        if existing:
+
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists."
+            )
+
+        conn.execute("""
+            INSERT INTO users (
+                id,
+                email,
+                display_name,
+                password_hash,
+                is_verified
+            )
+            VALUES (%s, %s, %s, %s, FALSE)
+        """, (
+            user_id,
+            email,
+            display_name,
+            hashed_password
+        ))
+
+        conn.execute("""
+            INSERT INTO email_verification_tokens (
+                user_id,
+                token_hash,
+                expires_at
+            )
+            VALUES (%s, %s, %s)
+        """, (
+            user_id,
+            token_hash,
+            datetime.now(timezone.utc)
+            + timedelta(minutes=EMAIL_VERIFICATION_MINUTES)
+        ))
+
+    try:
+
+        send_verification_email(
+            email,
+            verification_token
+        )
+
+    except Exception:
+
+        print("VERIFICATION EMAIL COULD NOT BE SENT.")
+
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Your account was created, but the verification "
+                "email could not be sent. Please contact support."
+            )
+        )
+
+    return {
+        "success": True,
+        "message": "Account created. Check your email to verify it."
+    }
+
+
+# --------------------------------------------------
+# VERIFY EMAIL
+# --------------------------------------------------
+
+@app.get("/auth/verify-email")
+def verify_email(token: str = Query(...)):
+
+    if len(token) > 500:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid verification link."
+        )
+
+    token_hash = hash_token(token)
+
+    with get_db_connection() as conn:
+
+        record = conn.execute("""
+            SELECT id, user_id
+            FROM email_verification_tokens
+            WHERE token_hash = %s
+            AND used_at IS NULL
+            AND expires_at > CURRENT_TIMESTAMP
+        """, (token_hash,)).fetchone()
+
+        if not record:
+
+            raise HTTPException(
+                status_code=400,
+                detail="This verification link is invalid or expired."
+            )
+
+        conn.execute("""
+            UPDATE users
+            SET is_verified = TRUE
+            WHERE id = %s
+        """, (record["user_id"],))
+
+        conn.execute("""
+            UPDATE email_verification_tokens
+            SET used_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+        """, (record["id"],))
+
+    return {
+        "success": True,
+        "message": "Your AURA email has been verified. You can now log in."
+    }
+
+
+# --------------------------------------------------
+# LOGIN
+# --------------------------------------------------
+
+@app.post("/auth/login")
+def login(request: LoginRequest):
+
+    email = str(request.email).strip().lower()
+
+    with get_db_connection() as conn:
+
+        user = conn.execute("""
+            SELECT id, email, display_name,
+                   password_hash, is_verified
+            FROM users
+            WHERE email = %s
+        """, (email,)).fetchone()
+
+    if not user or not password_hash.verify(
+        request.password,
+        user["password_hash"]
+    ):
+
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect email or password."
+        )
+
+    if not user["is_verified"]:
+
+        raise HTTPException(
+            status_code=403,
+            detail="Please verify your email before logging in."
+        )
+
+    token = create_access_token(
+        user["id"]
+    )
+
+    return {
+        "success": True,
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": ACCESS_TOKEN_MINUTES * 60,
+        "user": {
+            "id": user["id"],
+            "email": user["email"],
+            "display_name": user["display_name"]
+        }
+    }
+
+
+# --------------------------------------------------
+# CURRENT ACCOUNT
+# --------------------------------------------------
+
+@app.get("/auth/me")
+def get_me(user=Depends(get_current_user)):
+
+    return {
+        "success": True,
+        "user": {
+            "id": user["id"],
+            "email": user["email"],
+            "display_name": user["display_name"]
+        }
+    }
+
+
+# --------------------------------------------------
+# FORGOT PASSWORD
+# --------------------------------------------------
+
+@app.post("/auth/forgot-password")
+def forgot_password(request: ForgotPasswordRequest):
+
+    email = str(request.email).strip().lower()
+
+    with get_db_connection() as conn:
+
+        user = conn.execute("""
+            SELECT id, email
+            FROM users
+            WHERE email = %s
+            AND is_verified = TRUE
+        """, (email,)).fetchone()
+
+        if user:
+
+            reset_token = secrets.token_urlsafe(32)
+
+            conn.execute("""
+                UPDATE password_reset_tokens
+                SET used_at = CURRENT_TIMESTAMP
+                WHERE user_id = %s
+                AND used_at IS NULL
+            """, (user["id"],))
+
+            conn.execute("""
+                INSERT INTO password_reset_tokens (
+                    user_id,
+                    token_hash,
+                    expires_at
+                )
+                VALUES (%s, %s, %s)
+            """, (
+                user["id"],
+                hash_token(reset_token),
+                datetime.now(timezone.utc)
+                + timedelta(minutes=PASSWORD_RESET_MINUTES)
+            ))
+
+        else:
+
+            reset_token = None
+
+    if user and reset_token:
+
+        try:
+
+            send_password_reset_email(
+                email,
+                reset_token
+            )
+
+        except Exception:
+
+            print("PASSWORD RESET EMAIL COULD NOT BE SENT.")
+
+    return {
+        "success": True,
+        "message": (
+            "If an account exists with that email, "
+            "password reset instructions will be sent."
+        )
+    }
+
+
+# --------------------------------------------------
+# RESET PASSWORD
+# --------------------------------------------------
+
+@app.post("/auth/reset-password")
+def reset_password(request: ResetPasswordRequest):
+
+    token_hash = hash_token(request.token)
+
+    with get_db_connection() as conn:
+
+        record = conn.execute("""
+            SELECT id, user_id
+            FROM password_reset_tokens
+            WHERE token_hash = %s
+            AND used_at IS NULL
+            AND expires_at > CURRENT_TIMESTAMP
+        """, (token_hash,)).fetchone()
+
+        if not record:
+
+            raise HTTPException(
+                status_code=400,
+                detail="This password reset link is invalid or expired."
+            )
+
+        new_hash = password_hash.hash(
+            request.new_password
+        )
+
+        conn.execute("""
+            UPDATE users
+            SET password_hash = %s
+            WHERE id = %s
+        """, (
+            new_hash,
+            record["user_id"]
+        ))
+
+        conn.execute("""
+            UPDATE password_reset_tokens
+            SET used_at = CURRENT_TIMESTAMP
+            WHERE user_id = %s
+            AND used_at IS NULL
+        """, (record["user_id"],))
+
+    return {
+        "success": True,
+        "message": "Your password has been changed. Please log in."
+    }
 
 
 # --------------------------------------------------
@@ -300,16 +970,13 @@ class EditMessageRequest(BaseModel):
 def validate_user_and_conversation(user_id, conversation_id):
 
     if not user_id or len(user_id) > 100:
+
         raise HTTPException(
             status_code=400,
             detail="Invalid user ID."
         )
 
-    if not conversation_id or len(conversation_id) > 100:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid conversation ID."
-        )
+    validate_conversation_id(conversation_id)
 
 
 # --------------------------------------------------
@@ -370,9 +1037,11 @@ def search_web(query):
 @app.post("/videos/upload")
 def upload_video(
     file: UploadFile = File(...),
-    user_id: str = Form(...),
-    conversation_id: str = Form(...)
+    conversation_id: str = Form(...),
+    user=Depends(get_current_user)
 ):
+
+    user_id = user["id"]
 
     validate_user_and_conversation(
         user_id,
@@ -396,6 +1065,7 @@ def upload_video(
         suffix = ".mp4"
 
     temporary_path = None
+    uploaded_file = None
 
     try:
 
@@ -544,12 +1214,16 @@ def upload_video(
 # --------------------------------------------------
 
 @app.post("/chat")
-def chat(request: ChatRequest):
+def chat(
+    request: ChatRequest,
+    user=Depends(get_current_user)
+):
 
+    user_id = user["id"]
     question = request.message.strip()
 
     validate_user_and_conversation(
-        request.user_id,
+        user_id,
         request.conversation_id
     )
 
@@ -661,7 +1335,7 @@ def chat(request: ChatRequest):
                 AND conversation_id = %s
             """, (
                 video_ids,
-                request.user_id,
+                user_id,
                 request.conversation_id
             )).fetchall()
 
@@ -772,7 +1446,7 @@ def chat(request: ChatRequest):
             ORDER BY id DESC
             LIMIT 10
         """, (
-            request.user_id,
+            user_id,
             request.conversation_id
         )).fetchall()
 
@@ -834,7 +1508,7 @@ def chat(request: ChatRequest):
                     DO UPDATE SET
                         updated_at = CURRENT_TIMESTAMP
                 """, (
-                    request.user_id,
+                    user_id,
                     request.conversation_id,
                     title
                 ))
@@ -847,7 +1521,7 @@ def chat(request: ChatRequest):
                 if video_parts:
                     saved_question += "\n[Video attached]"
 
-                user_message = conn.execute("""
+                user_message_row = conn.execute("""
                     INSERT INTO chat_messages (
                         user_id,
                         conversation_id,
@@ -857,7 +1531,7 @@ def chat(request: ChatRequest):
                     VALUES (%s, %s, %s, %s)
                     RETURNING id
                 """, (
-                    request.user_id,
+                    user_id,
                     request.conversation_id,
                     "user",
                     saved_question
@@ -874,7 +1548,7 @@ def chat(request: ChatRequest):
                     VALUES (%s, %s, %s, %s, %s::jsonb)
                     RETURNING id
                 """, (
-                    request.user_id,
+                    user_id,
                     request.conversation_id,
                     "model",
                     answer,
@@ -885,7 +1559,7 @@ def chat(request: ChatRequest):
                 "answer": answer,
                 "sources": sources,
                 "conversation_id": request.conversation_id,
-                "user_message_id": user_message["id"],
+                "user_message_id": user_message_row["id"],
                 "assistant_message_id": assistant_message["id"]
             }
 
@@ -908,22 +1582,17 @@ def chat(request: ChatRequest):
 
 
 # --------------------------------------------------
-# EDIT AND DELETE INDIVIDUAL MESSAGES
+# EDIT INDIVIDUAL MESSAGES
 # --------------------------------------------------
 
 @app.patch("/messages/{message_id}")
 def edit_message(
     message_id: int,
-    request: EditMessageRequest
+    request: EditMessageRequest,
+    user=Depends(get_current_user)
 ):
 
-    if not request.user_id or len(request.user_id) > 100:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid user ID."
-        )
-
+    user_id = user["id"]
     content = request.content.strip()
 
     if not content:
@@ -945,7 +1614,7 @@ def edit_message(
         """, (
             content,
             message_id,
-            request.user_id
+            user_id
         )).fetchone()
 
         if not result:
@@ -961,7 +1630,7 @@ def edit_message(
             WHERE user_id = %s
             AND conversation_id = %s
         """, (
-            request.user_id,
+            user_id,
             result["conversation_id"]
         ))
 
@@ -971,18 +1640,17 @@ def edit_message(
     }
 
 
+# --------------------------------------------------
+# DELETE INDIVIDUAL MESSAGES
+# --------------------------------------------------
+
 @app.delete("/messages/{message_id}")
 def delete_message(
     message_id: int,
-    user_id: str = Query(...)
+    user=Depends(get_current_user)
 ):
 
-    if not user_id or len(user_id) > 100:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid user ID."
-        )
+    user_id = user["id"]
 
     with get_db_connection() as conn:
 
@@ -1025,15 +1693,10 @@ def delete_message(
 
 @app.get("/history")
 def get_history(
-    user_id: str = Query(default="anonymous")
+    user=Depends(get_current_user)
 ):
 
-    if not user_id or len(user_id) > 100:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid user ID."
-        )
+    user_id = user["id"]
 
     with get_db_connection() as conn:
 
@@ -1061,8 +1724,10 @@ def get_history(
 @app.get("/history/{conversation_id}")
 def get_conversation(
     conversation_id: str,
-    user_id: str = Query(default="anonymous")
+    user=Depends(get_current_user)
 ):
+
+    user_id = user["id"]
 
     validate_user_and_conversation(
         user_id,
@@ -1131,8 +1796,10 @@ def get_conversation(
 @app.delete("/history/{conversation_id}")
 def delete_conversation(
     conversation_id: str,
-    user_id: str = Query(default="anonymous")
+    user=Depends(get_current_user)
 ):
+
+    user_id = user["id"]
 
     validate_user_and_conversation(
         user_id,
@@ -1168,10 +1835,15 @@ def delete_conversation(
 # --------------------------------------------------
 
 @app.post("/recordings")
-def save_recording(request: RecordingRequest):
+def save_recording(
+    request: RecordingRequest,
+    user=Depends(get_current_user)
+):
+
+    user_id = user["id"]
 
     validate_user_and_conversation(
-        request.user_id,
+        user_id,
         request.conversation_id
     )
 
@@ -1243,7 +1915,7 @@ def save_recording(request: RecordingRequest):
             DO UPDATE SET
                 updated_at = CURRENT_TIMESTAMP
         """, (
-            request.user_id,
+            user_id,
             request.conversation_id,
             "Voice conversation"
         ))
@@ -1260,7 +1932,7 @@ def save_recording(request: RecordingRequest):
             VALUES (%s, %s, %s, %s, %s, %s)
         """, (
             recording_id,
-            request.user_id,
+            user_id,
             request.conversation_id,
             request.mime_type,
             audio_bytes,
@@ -1281,15 +1953,10 @@ def save_recording(request: RecordingRequest):
 @app.get("/recordings/{recording_id}")
 def get_recording(
     recording_id: str,
-    user_id: str = Query(default="anonymous")
+    user=Depends(get_current_user)
 ):
 
-    if not user_id or len(user_id) > 100:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid user ID."
-        )
+    user_id = user["id"]
 
     with get_db_connection() as conn:
 
@@ -1326,15 +1993,10 @@ def get_recording(
 @app.delete("/recordings/{recording_id}")
 def delete_recording(
     recording_id: str,
-    user_id: str = Query(default="anonymous")
+    user=Depends(get_current_user)
 ):
 
-    if not user_id or len(user_id) > 100:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid user ID."
-        )
+    user_id = user["id"]
 
     with get_db_connection() as conn:
 
@@ -1358,4 +2020,3 @@ def delete_recording(
         "success": True,
         "message": "Recording deleted."
     }
-
