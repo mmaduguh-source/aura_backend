@@ -146,9 +146,11 @@ def send_arkesel_otp(phone_number: str):
     sender_id = os.environ.get("ARKESEL_SENDER_ID", "AURA")
 
     if not api_key:
+        print("ARKESEL ERROR: ARKESEL_API_KEY is missing.")
+
         raise HTTPException(
             status_code=503,
-            detail="Phone verification is temporarily unavailable."
+            detail="SMS configuration is incomplete."
         )
 
     headers = {
@@ -176,20 +178,43 @@ def send_arkesel_otp(phone_number: str):
             json=payload,
             timeout=20
         )
-        response.raise_for_status()
-        result = response.json()
+
+        print("ARKESEL HTTP STATUS:", response.status_code)
+
+        try:
+            result = response.json()
+        except ValueError:
+            print("ARKESEL ERROR: Response was not valid JSON.")
+            print("ARKESEL RESPONSE STATUS:", response.status_code)
+
+            raise HTTPException(
+                status_code=503,
+                detail="SMS provider returned an unexpected response."
+            )
+
+        print("ARKESEL RESPONSE CODE:", result.get("code"))
+        print("ARKESEL RESPONSE MESSAGE:", result.get("message"))
+
+        if not response.ok:
+            raise HTTPException(
+                status_code=503,
+                detail="SMS provider rejected the request."
+            )
 
         if str(result.get("code")) != "1000":
             raise HTTPException(
                 status_code=503,
-                detail="Unable to send verification code. Please try again."
+                detail="Arkesel could not send the verification code."
             )
 
-    except requests.RequestException:
+    except requests.RequestException as e:
+        print("ARKESEL REQUEST ERROR:", type(e).__name__)
+
         raise HTTPException(
             status_code=503,
             detail="SMS service is temporarily unavailable."
         )
+
 
 
 def verify_arkesel_otp(phone_number: str, code: str):
