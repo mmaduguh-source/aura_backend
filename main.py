@@ -1,4 +1,3 @@
-
 import os
 import time
 import base64
@@ -472,6 +471,10 @@ class RefreshTokenRequest(BaseModel):
     refresh_token: str = Field(min_length=40, max_length=500)
 
 
+class ResendVerificationRequest(BaseModel):
+    email: EmailStr
+
+
 class ForgotPasswordRequest(BaseModel):
     email: EmailStr
 
@@ -522,9 +525,7 @@ class FeatureRestrictionRequest(BaseModel):
     feature: str
     restricted: bool
     reason: str = Field(min_length=3, max_length=500)
-
-
-# ==================================================
+    # ==================================================
 # USER AUTHENTICATION
 # ==================================================
 
@@ -768,13 +769,18 @@ def refresh_user_session(request: RefreshTokenRequest):
             SELECT
                 s.id,
                 s.user_id,
+                u.is_verified,
                 u.account_status,
-                u.is_verified
+                u.restricted_features,
+                u.restriction_reason,
+                u.restriction_message,
+                u.restricted_at,
+                u.restriction_expires_at
             FROM user_sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.refresh_token_hash = %s
             AND s.revoked_at IS NULL
-            FOR UPDATE OF s
+            FOR UPDATE OF s, u
         """, (token_hash,)).fetchone()
 
         if not session:
@@ -784,36 +790,70 @@ def refresh_user_session(request: RefreshTokenRequest):
                 "SESSION_REVOKED"
             )
 
-        elif not session["is_verified"]:
-
-            conn.execute("""
-                UPDATE user_sessions
-                SET revoked_at = CURRENT_TIMESTAMP
-                WHERE id = %s
-                AND revoked_at IS NULL
-            """, (session["id"],))
-
-            account_error = (
-                403,
-                "Please verify your email address."
-            )
-
         else:
 
-            conn.execute("""
-                UPDATE user_sessions
-                SET refresh_token_hash = %s,
-                    last_used_at = CURRENT_TIMESTAMP
-                WHERE id = %s
-            """, (
-                hash_refresh_token(new_refresh_token),
-                session["id"]
-            ))
+            # Automatically restore expired temporary restrictions.
+            expires_at = session["restriction_expires_at"]
 
-            new_access_token = create_access_token(
-                session["user_id"],
-                session["id"]
-            )
+            if (
+                session["account_status"] != "active"
+                and expires_at
+                and expires_at <= datetime.now(timezone.utc)
+            ):
+
+                conn.execute("""
+                    UPDATE users
+                    SET account_status = 'active',
+                        restriction_reason = NULL,
+                        restriction_message = NULL,
+                        restricted_at = NULL,
+                        restriction_expires_at = NULL
+                    WHERE id = %s
+                """, (session["user_id"],))
+
+                session["account_status"] = "active"
+                session["restriction_reason"] = None
+                session["restriction_message"] = None
+                session["restricted_at"] = None
+                session["restriction_expires_at"] = None
+
+            if session["account_status"] != "active":
+
+                account_error = (
+                    403,
+                    get_account_restriction_details(session)
+                )
+
+            elif not session["is_verified"]:
+
+                conn.execute("""
+                    UPDATE user_sessions
+                    SET revoked_at = CURRENT_TIMESTAMP
+                    WHERE id = %s
+                    AND revoked_at IS NULL
+                """, (session["id"],))
+
+                account_error = (
+                    403,
+                    "Please verify your email address."
+                )
+
+            else:
+
+                conn.execute("""
+                    UPDATE user_sessions
+                    SET refresh_token_hash = %s,
+                        last_used_at = CURRENT_TIMESTAMP
+                    WHERE id = %s
+                """, (
+                    hash_refresh_token(new_refresh_token),
+                    session["id"]
+                ))
+
+                new_access_token = create_access_token(
+                    session["user_id"],
+                    session["id"]
+                )
 
     if account_error:
 
@@ -1657,11 +1697,22 @@ def blaze_get_logs(
         "success": True,
         "logs": logs
     }
-
-
-# ==================================================
+    # ==================================================
 # EMAIL
 # ==================================================
+
+def mask_email(email):
+
+    try:
+        name, domain = email.split("@", 1)
+
+        visible = name[:2] if len(name) > 2 else name[:1]
+
+        return visible + "***@" + domain
+
+    except Exception:
+        return "unknown email"
+
 
 def send_email(to_email, subject, html):
 
@@ -1669,28 +1720,59 @@ def send_email(to_email, subject, html):
     from_email = os.environ.get("RESEND_FROM_EMAIL")
 
     if not api_key or not from_email:
+
+        print("EMAIL ERROR: Resend configuration is missing.")
+
         raise RuntimeError("Email service is not configured.")
 
-    response = requests.post(
-        "https://api.resend.com/emails",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        },
-        json={
-            "from": from_email,
-            "to": [to_email],
-            "subject": subject,
-            "html": html
-        },
-        timeout=20
-    )
+    try:
 
-    if not response.ok:
+        response = requests.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "from": from_email,
+                "to": [to_email],
+                "subject": subject,
+                "html": html
+            },
+            timeout=20
+        )
 
-        print("EMAIL SERVICE ERROR:", response.status_code)
+        if not response.ok:
 
-        raise RuntimeError("Email could not be sent.")
+            print(
+                "RESEND DELIVERY ERROR:",
+                response.status_code,
+                response.text[:1000]
+            )
+
+            raise RuntimeError("Email could not be sent.")
+
+        try:
+            result = response.json()
+            message_id = result.get("id", "unknown")
+        except ValueError:
+            message_id = "unknown"
+
+        print(
+            "EMAIL ACCEPTED BY RESEND:",
+            mask_email(to_email),
+            "MESSAGE ID:",
+            message_id
+        )
+
+    except requests.RequestException as error:
+
+        print(
+            "RESEND CONNECTION ERROR:",
+            type(error).__name__
+        )
+
+        raise RuntimeError("Email service could not be reached.")
 
 
 def send_verification_email(email, token):
@@ -1763,7 +1845,7 @@ def signup(request: SignupRequest):
 
             raise HTTPException(
                 status_code=409,
-                detail="An account with this email already exists."
+                detail="An account with this email already exists. If it is not verified, use the resend verification option."
             )
 
         conn.execute("""
@@ -1794,18 +1876,90 @@ def signup(request: SignupRequest):
 
         send_verification_email(email, verification_token)
 
-    except Exception:
+    except Exception as error:
 
-        print("VERIFICATION EMAIL COULD NOT BE SENT.")
+        print(
+            "SIGNUP VERIFICATION EMAIL FAILED:",
+            type(error).__name__
+        )
 
         raise HTTPException(
             status_code=503,
-            detail="Account created, but verification email could not be sent."
+            detail="Your account was created, but the verification email could not be sent. Use the resend verification option to receive a new email."
         )
 
     return {
         "success": True,
         "message": "Account created. Check your email to verify it."
+    }
+
+
+# ==================================================
+# RESEND VERIFICATION EMAIL
+# ==================================================
+
+@app.post("/auth/resend-verification")
+def resend_verification_email(
+    request: ResendVerificationRequest
+):
+
+    email = str(request.email).strip().lower()
+
+    with get_db_connection() as conn:
+
+        user = conn.execute("""
+            SELECT id, email, is_verified
+            FROM users
+            WHERE email = %s
+        """, (email,)).fetchone()
+
+        if not user or user["is_verified"]:
+
+            return {
+                "success": True,
+                "message": "If an unverified account exists with that email, a verification email will be sent."
+            }
+
+        verification_token = secrets.token_urlsafe(32)
+
+        conn.execute("""
+            UPDATE email_verification_tokens
+            SET used_at = CURRENT_TIMESTAMP
+            WHERE user_id = %s
+            AND used_at IS NULL
+        """, (user["id"],))
+
+        conn.execute("""
+            INSERT INTO email_verification_tokens (
+                user_id, token_hash, expires_at
+            )
+            VALUES (%s, %s, %s)
+        """, (
+            user["id"],
+            hash_token(verification_token),
+            datetime.now(timezone.utc)
+            + timedelta(minutes=EMAIL_VERIFICATION_MINUTES)
+        ))
+
+    try:
+
+        send_verification_email(email, verification_token)
+
+    except Exception as error:
+
+        print(
+            "RESEND VERIFICATION FAILED:",
+            type(error).__name__
+        )
+
+        raise HTTPException(
+            status_code=503,
+            detail="The verification email could not be sent. Please try again later."
+        )
+
+    return {
+        "success": True,
+        "message": "A new verification email has been sent. Check your inbox."
     }
 
 
@@ -1850,8 +2004,9 @@ def verify_email(token: str = Query(...)):
         conn.execute("""
             UPDATE email_verification_tokens
             SET used_at = CURRENT_TIMESTAMP
-            WHERE id = %s
-        """, (record["id"],))
+            WHERE user_id = %s
+            AND used_at IS NULL
+        """, (record["user_id"],))
 
     return {
         "success": True,
@@ -1885,6 +2040,7 @@ def login(request: LoginRequest):
                 restriction_expires_at
             FROM users
             WHERE email = %s
+            FOR UPDATE
         """, (email,)).fetchone()
 
         if not user or not password_hash.verify(
@@ -1895,6 +2051,38 @@ def login(request: LoginRequest):
             raise HTTPException(
                 status_code=401,
                 detail="Incorrect email or password."
+            )
+
+        # Restore an expired temporary restriction.
+        expires_at = user["restriction_expires_at"]
+
+        if (
+            user["account_status"] != "active"
+            and expires_at
+            and expires_at <= datetime.now(timezone.utc)
+        ):
+
+            conn.execute("""
+                UPDATE users
+                SET account_status = 'active',
+                    restriction_reason = NULL,
+                    restriction_message = NULL,
+                    restricted_at = NULL,
+                    restriction_expires_at = NULL
+                WHERE id = %s
+            """, (user["id"],))
+
+            user["account_status"] = "active"
+            user["restriction_reason"] = None
+            user["restriction_message"] = None
+            user["restricted_at"] = None
+            user["restriction_expires_at"] = None
+
+        if user["account_status"] != "active":
+
+            raise HTTPException(
+                status_code=403,
+                detail=get_account_restriction_details(user)
             )
 
         if not user["is_verified"]:
@@ -1938,7 +2126,7 @@ def login(request: LoginRequest):
 # ==================================================
 
 @app.get("/auth/me")
-def get_me(user=Depends(get_authenticated_user)):
+def get_me(user=Depends(get_current_user)):
 
     return {
         "success": True,
@@ -2007,9 +2195,12 @@ def forgot_password(request: ForgotPasswordRequest):
 
             send_password_reset_email(email, reset_token)
 
-        except Exception:
+        except Exception as error:
 
-            print("PASSWORD RESET EMAIL COULD NOT BE SENT.")
+            print(
+                "PASSWORD RESET EMAIL FAILED:",
+                type(error).__name__
+            )
 
     return {
         "success": True,
@@ -2116,7 +2307,7 @@ def search_web(query):
 
     except requests.RequestException as error:
 
-        print("WEB SEARCH ERROR:", str(error))
+        print("WEB SEARCH ERROR:", type(error).__name__)
 
         return []
 
@@ -2270,7 +2461,7 @@ def upload_video(
 
     except Exception as error:
 
-        print("VIDEO UPLOAD ERROR:", str(error))
+        print("VIDEO UPLOAD ERROR:", type(error).__name__)
 
         raise HTTPException(
             status_code=500,
@@ -3026,7 +3217,7 @@ def health():
 
     except Exception as error:
 
-        print("HEALTH CHECK ERROR:", str(error))
+        print("HEALTH CHECK ERROR:", type(error).__name__)
 
         raise HTTPException(
             status_code=503,
