@@ -21,7 +21,7 @@ from fastapi import (
     FastAPI, HTTPException, Query, File, UploadFile,
     Form, Depends, Header
 )
-from fastapi.responses import Response
+from fastapi.responses import Response, HTMLResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field, EmailStr
 from pwdlib import PasswordHash
