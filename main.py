@@ -2214,6 +2214,13 @@ def forgot_password(request: ForgotPasswordRequest):
 
 @app.get("/auth/reset-password", response_class=HTMLResponse)
 def password_reset_page(token: str = Query(...)):
+
+    if len(token) > 500:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid password reset link."
+        )
+
     page = """
     <!DOCTYPE html>
     <html>
@@ -2231,7 +2238,9 @@ def password_reset_page(token: str = Query(...)):
                 color: white;
                 font-family: Arial, sans-serif;
             }
+
             .container {
+                box-sizing: border-box;
                 width: 85%;
                 max-width: 380px;
                 padding: 28px;
@@ -2239,7 +2248,11 @@ def password_reset_page(token: str = Query(...)):
                 border-radius: 18px;
                 text-align: center;
             }
-            h1 { color: #398BEB; }
+
+            h1 {
+                color: #398BEB;
+            }
+
             input {
                 box-sizing: border-box;
                 width: 100%;
@@ -2250,6 +2263,7 @@ def password_reset_page(token: str = Query(...)):
                 background: #081426;
                 color: white;
             }
+
             button {
                 width: 100%;
                 padding: 14px;
@@ -2261,9 +2275,13 @@ def password_reset_page(token: str = Query(...)):
                 font-weight: bold;
                 cursor: pointer;
             }
-            #message { margin-top: 15px; }
+
+            #message {
+                margin-top: 15px;
+            }
         </style>
     </head>
+
     <body>
         <div class="container">
             <h1>AURA</h1>
@@ -2276,18 +2294,19 @@ def password_reset_page(token: str = Query(...)):
                     id="password"
                     placeholder="New password"
                     minlength="10"
+                    maxlength="128"
                     required
                 >
+
                 <input
                     type="password"
                     id="confirmPassword"
                     placeholder="Confirm new password"
                     minlength="10"
+                    maxlength="128"
                     required
                 >
 
-const password = document.getElementById("password").value;
-                
                 <button type="submit">Reset Password</button>
             </form>
 
@@ -2297,51 +2316,86 @@ const password = document.getElementById("password").value;
         <script>
             const token = "__TOKEN__";
 
-            document.getElementById("resetForm").addEventListener("submit", async (event) => {
-                event.preventDefault();
+            document.getElementById("resetForm").addEventListener(
+                "submit",
+                async (event) => {
+                    event.preventDefault();
 
-                const password = document.getElementById("password").value;
-                const confirmPassword = document.getElementById("confirmPassword").value;
-                const message = document.getElementById("message");
+                    const password =
+                        document.getElementById("password").value;
 
-                if (password !== confirmPassword) {
-                    message.textContent = "Passwords do not match.";
-                    return;
-                }
+                    const confirmPassword =
+                        document.getElementById("confirmPassword").value;
 
-                message.textContent = "Updating password...";
+                    const message =
+                        document.getElementById("message");
 
-                try {
-                    const response = await fetch("/auth/reset-password", {
-                        method: "POST",
-                        headers: {
-                            "Content-Type": "application/json"
-                        },
-                        body: JSON.stringify({
-                            token: token,
-                            new_password: password
-                        })
-                    });
-
-                    const data = await response.json();
-
-                    if (response.ok) {
-                        message.textContent = "Password reset successful. You can now log in to AURA.";
-                        document.getElementById("resetForm").style.display = "none";
-                    } else {
-                        message.textContent = data.detail || "Password reset failed. Your link may have expired.";
+                    if (password.length < 10) {
+                        message.textContent =
+                            "Password must contain at least 10 characters.";
+                        return;
                     }
-                } catch (error) {
-                    message.textContent = "Connection error. Please try again.";
+
+                    if (password.length > 128) {
+                        message.textContent =
+                            "Password must not exceed 128 characters.";
+                        return;
+                    }
+
+                    if (password !== confirmPassword) {
+                        message.textContent =
+                            "Passwords do not match.";
+                        return;
+                    }
+
+                    message.textContent = "Updating password...";
+
+                    try {
+                        const response = await fetch(
+                            "/auth/reset-password",
+                            {
+                                method: "POST",
+                                headers: {
+                                    "Content-Type": "application/json"
+                                },
+                                body: JSON.stringify({
+                                    token: token,
+                                    new_password: password
+                                })
+                            }
+                        );
+
+                        const data = await response.json();
+
+                        if (response.ok) {
+                            message.textContent =
+                                "Password reset successful. You can now log in to AURA.";
+
+                            document.getElementById(
+                                "resetForm"
+                            ).style.display = "none";
+
+                        } else {
+                            message.textContent =
+                                typeof data.detail === "string"
+                                ? data.detail
+                                : "Password reset failed. Your link may have expired.";
+                        }
+
+                    } catch (error) {
+                        message.textContent =
+                            "Connection error. Please try again.";
+                    }
                 }
-            });
+            );
         </script>
     </body>
     </html>
     """
 
-    return HTMLResponse(content=page.replace("__TOKEN__", token))
-
+    return HTMLResponse(
+        content=page.replace("__TOKEN__", token)
+    )
 
 @app.post("/auth/reset-password")
 def reset_password(request: ResetPasswordRequest):
