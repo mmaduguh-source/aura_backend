@@ -2275,16 +2275,19 @@ def password_reset_page(token: str = Query(...)):
                     type="password"
                     id="password"
                     placeholder="New password"
-                    minlength="8"
+                    minlength="10"
                     required
                 >
                 <input
                     type="password"
                     id="confirmPassword"
                     placeholder="Confirm new password"
-                    minlength="8"
+                    minlength="10"
                     required
                 >
+
+const password = document.getElementById("password").value;
+                
                 <button type="submit">Reset Password</button>
             </form>
 
