@@ -2314,7 +2314,7 @@ def password_reset_page(token: str = Query(...)):
         </div>
 
         <script>
-            const token = "__TOKEN__";
+            const token = __TOKEN__;
 
             document.getElementById("resetForm").addEventListener(
                 "submit",
@@ -2394,8 +2394,8 @@ def password_reset_page(token: str = Query(...)):
     """
 
     return HTMLResponse(
-        content=page.replace("__TOKEN__", token)
-    )
+    content=page.replace("__TOKEN__", json.dumps(token))
+)
 
 @app.post("/auth/reset-password")
 def reset_password(request: ResetPasswordRequest):
