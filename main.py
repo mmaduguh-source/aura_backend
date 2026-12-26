@@ -318,19 +318,24 @@ def setup_database():
             WHERE phone_number IS NOT NULL
         """)
 
-      conn.execute("""
-    CREATE TABLE IF NOT EXISTS pending_phone_signups (
-        phone_number TEXT PRIMARY KEY,
-        display_name TEXT NOT NULL,
-        email TEXT,
-        password_hash TEXT NOT NULL,
-        expires_at TIMESTAMPTZ NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        last_sent_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        send_count INTEGER NOT NULL DEFAULT 1,
-        attempts INTEGER NOT NULL DEFAULT 0
-    )
-""")
+             conn.execute("""
+            CREATE TABLE IF NOT EXISTS pending_phone_signups (
+                phone_number TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                email TEXT,
+                password_hash TEXT NOT NULL,
+                expires_at TIMESTAMPTZ NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_sent_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                send_count INTEGER NOT NULL DEFAULT 1,
+                attempts INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+        conn.execute("""
+            ALTER TABLE pending_phone_signups
+            ADD COLUMN IF NOT EXISTS email TEXT
+        """) 
 
 conn.execute("""
     ALTER TABLE pending_phone_signups
