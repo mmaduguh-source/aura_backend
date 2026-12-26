@@ -289,6 +289,7 @@ def get_account_restriction_details(user):
 # ==================================================
 
 
+
 def setup_database():
     with get_db_connection() as conn:
 
