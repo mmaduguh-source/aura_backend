@@ -3262,15 +3262,16 @@ def chat(
                     json.dumps(sources)
                 )).fetchone()
 
-                        return {
-                "answer": answer,
-                "sources": sources,
-                "suggested_questions": suggested_questions,
-                "conversation_id": request.conversation_id,
-                "user_message_id": user_message_row["id"],
-                "assistant_message_id": assistant_message["id"]
-            }
+                return {
+                    "answer": answer,
+                    "sources": sources,
+                    "suggested_questions": suggested_questions,
+                    "conversation_id": request.conversation_id,
+                    "user_message_id": user_message_row["id"],
+                    "assistant_message_id": assistant_message["id"]
+                }
 
+                
         except ServerError as error:
             if (
                 "503" not in str(error)
