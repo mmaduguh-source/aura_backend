@@ -2513,11 +2513,11 @@ def login(request: LoginRequest):
     access_token = None
     refresh_token = None
 
-login_condition = (
-    "LOWER(email) = %s"
-    if has_email
-    else "phone_number = %s"
-)
+    login_condition = (
+        "LOWER(email) = %s"
+        if has_email
+        else "phone_number = %s"
+    )
 
     with get_db_connection() as conn:
         user = conn.execute(f"""
@@ -2535,15 +2535,14 @@ login_condition = (
                 restricted_at,
                 restriction_expires_at
             FROM users
-          WHERE {login_condition}
+            WHERE {login_condition}
             FOR UPDATE
         """, (login_value,)).fetchone()
 
         if not user or not password_hash.verify(
             request.password,
             user["password_hash"]
-        ):
-            account_error = (
+        ):            account_error = (
                 401,
                 f"Incorrect {login_label}."
             )
