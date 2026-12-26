@@ -2917,6 +2917,72 @@ def upload_video(
 
         file.file.close()
 
+# ==================================================
+# SUGGESTED FOLLOW-UP QUESTIONS
+# ==================================================
+
+def generate_follow_up_questions(conversation_contents, answer):
+    try:
+        prompt = f"""
+Based on the conversation and AURA's latest answer below,
+suggest exactly TWO useful questions the user might naturally
+want to ask next.
+
+Requirements:
+- Both questions must be relevant to the conversation.
+- Each question must explore a useful next step or related detail.
+- Avoid repeating the original question.
+- Keep each question short and natural.
+- Do not include numbering or explanations.
+- Return valid JSON only.
+
+AURA's latest answer:
+{answer}
+
+Return this exact JSON structure:
+{{
+    "questions": [
+        "First suggested question?",
+        "Second suggested question?"
+    ]
+}}
+"""
+
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=conversation_contents + [
+                types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=prompt)]
+                )
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                max_output_tokens=150
+            )
+        )
+
+        data = json.loads(response.text or "{}")
+        questions = data.get("questions", [])
+
+        if not isinstance(questions, list):
+            return []
+
+        questions = [
+            item.strip()
+            for item in questions
+            if isinstance(item, str) and item.strip()
+        ]
+
+        return questions[:2] if len(questions) >= 2 else []
+
+    except Exception as error:
+        print(
+            "FOLLOW-UP GENERATION ERROR:",
+            type(error).__name__
+        )
+        return []
+
 
 # ==================================================
 # CHAT
@@ -3142,6 +3208,10 @@ def chat(
             )
 
             answer = response.text or "I couldn't generate a response."
+            suggested_questions = generate_follow_up_questions(
+    conversation_contents,
+    answer
+)
 
             with get_db_connection() as conn:
                 conn.execute("""
@@ -3199,6 +3269,14 @@ def chat(
                 "user_message_id": user_message_row["id"],
                 "assistant_message_id": assistant_message["id"]
             }
+            return {
+    "answer": answer,
+    "sources": sources,
+    "suggested_questions": suggested_questions,
+    "conversation_id": request.conversation_id,
+    "user_message_id": user_message_row["id"],
+    "assistant_message_id": assistant_message["id"]
+}
 
         except ServerError as error:
             if (
