@@ -23,7 +23,7 @@ from fastapi import (
 )
 from fastapi.responses import Response, HTMLResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, Field, EmailStr, field_validator
 from pwdlib import PasswordHash
 
 from google import genai
@@ -318,36 +318,46 @@ def setup_database():
             WHERE phone_number IS NOT NULL
         """)
 
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS pending_phone_signups (
-                phone_number TEXT PRIMARY KEY,
-                display_name TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                expires_at TIMESTAMPTZ NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                last_sent_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                send_count INTEGER NOT NULL DEFAULT 1,
-                attempts INTEGER NOT NULL DEFAULT 0
-            )
-        """)
+      conn.execute("""
+    CREATE TABLE IF NOT EXISTS pending_phone_signups (
+        phone_number TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        email TEXT,
+        password_hash TEXT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        last_sent_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        send_count INTEGER NOT NULL DEFAULT 1,
+        attempts INTEGER NOT NULL DEFAULT 0
+    )
+""")
 
-        conn.execute("""
-            ALTER TABLE users
-            ADD COLUMN IF NOT EXISTS account_status
-            TEXT NOT NULL DEFAULT 'active'
-        """)
+conn.execute("""
+    ALTER TABLE pending_phone_signups
+    ADD COLUMN IF NOT EXISTS email TEXT
+""")
 
-        conn.execute("""
-            ALTER TABLE users
-            ADD COLUMN IF NOT EXISTS restricted_features
-            JSONB NOT NULL DEFAULT '[]'::jsonb
-        """)
+conn.execute("""
+    ALTER TABLE pending_phone_signups
+    ADD COLUMN IF NOT EXISTS email TEXT
+""")
 
-        conn.execute("""
-            ALTER TABLE users
-            ADD COLUMN IF NOT EXISTS restriction_reason TEXT
-        """)
+conn.execute("""
+    ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS account_status
+    TEXT NOT NULL DEFAULT 'active'
+""")
 
+conn.execute("""
+    ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS restricted_features
+    JSONB NOT NULL DEFAULT '[]'::jsonb
+""")
+
+conn.execute("""
+    ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS restriction_reason TEXT
+""")
         conn.execute("""
             ALTER TABLE users
             ADD COLUMN IF NOT EXISTS restriction_message TEXT
@@ -651,13 +661,19 @@ class LoginRequest(BaseModel):
 
 class SendPhoneOTPRequest(BaseModel):
     display_name: str = Field(min_length=2, max_length=80)
+    email: EmailStr
     phone_number: str = Field(min_length=9, max_length=16)
     password: str = Field(min_length=10, max_length=128)
-
-
 class VerifyPhoneOTPRequest(BaseModel):
     phone_number: str = Field(min_length=9, max_length=16)
     code: str = Field(min_length=6, max_length=6)
+
+@field_validator("code")
+@classmethod
+def validate_code(cls, value):
+    if not value.isdigit():
+        raise ValueError("Verification code must contain digits.")
+    return value
 
 
 class RefreshTokenRequest(BaseModel):
@@ -1936,29 +1952,76 @@ def signup(request: SignupRequest):
 
 @app.post("/auth/send-otp")
 def send_phone_otp(request: SendPhoneOTPRequest):
-    phone_number = normalize_ghana_phone_number(request.phone_number)
+
+    phone_number = normalize_ghana_phone_number(
+        request.phone_number
+    )
+
+    email = str(request.email).strip().lower()
 
     account_error = None
 
     with get_db_connection() as conn:
+
+        # Prevent simultaneous signup requests for the same phone.
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
             (phone_number,)
         )
 
-        existing_user = conn.execute("""
+        # Check existing phone number.
+        existing_phone = conn.execute("""
             SELECT id
             FROM users
             WHERE phone_number = %s
         """, (phone_number,)).fetchone()
 
-        if existing_user:
+        if existing_phone:
             account_error = (
                 409,
                 "This phone number is already registered."
             )
 
         else:
+
+            # Check existing email address.
+            existing_email = conn.execute("""
+                SELECT id
+                FROM users
+                WHERE LOWER(email) = %s
+            """, (email,)).fetchone()
+
+            if existing_email:
+                account_error = (
+                    409,
+                    "This email address is already registered. "
+                    "If the account is not verified, use the "
+                    "resend verification option."
+                )
+
+            else:
+
+                # Prevent the same email being used by another
+                # pending phone signup.
+                pending_email = conn.execute("""
+                    SELECT phone_number
+                    FROM pending_phone_signups
+                    WHERE LOWER(email) = %s
+                      AND phone_number <> %s
+                """, (
+                    email,
+                    phone_number
+                )).fetchone()
+
+                if pending_email:
+                    account_error = (
+                        409,
+                        "This email address is already being used "
+                        "for another pending signup."
+                    )
+
+        if not account_error:
+
             pending = conn.execute("""
                 SELECT created_at, last_sent_at, send_count
                 FROM pending_phone_signups
@@ -1966,12 +2029,16 @@ def send_phone_otp(request: SendPhoneOTPRequest):
                 FOR UPDATE
             """, (phone_number,)).fetchone()
 
+            # 60-second cooldown.
             if pending:
+
                 cooldown = conn.execute("""
                     SELECT (
                         NOW() < %s + INTERVAL '60 seconds'
                     ) AS active
-                """, (pending["last_sent_at"],)).fetchone()["active"]
+                """, (
+                    pending["last_sent_at"],
+                )).fetchone()["active"]
 
                 if cooldown:
                     account_error = (
@@ -1979,12 +2046,16 @@ def send_phone_otp(request: SendPhoneOTPRequest):
                         "Please wait 60 seconds before requesting another code."
                     )
 
+            # Maximum five requests per hour.
             if not account_error and pending:
+
                 recent = conn.execute("""
                     SELECT (
                         %s > NOW() - INTERVAL '1 hour'
                     ) AS active
-                """, (pending["created_at"],)).fetchone()["active"]
+                """, (
+                    pending["created_at"],
+                )).fetchone()["active"]
 
                 if recent and pending["send_count"] >= 5:
                     account_error = (
@@ -1992,25 +2063,32 @@ def send_phone_otp(request: SendPhoneOTPRequest):
                         "Too many verification requests. Try again later."
                     )
 
+            # Send SMS OTP.
             if not account_error:
+
                 try:
                     send_arkesel_otp(phone_number)
+
                 except HTTPException as error:
                     account_error = (
                         error.status_code,
                         error.detail
                     )
+
                 except Exception:
                     account_error = (
                         502,
                         "Could not send the verification code. Please try again."
                     )
 
+            # Save pending signup.
             if not account_error:
+
                 conn.execute("""
                     INSERT INTO pending_phone_signups (
                         phone_number,
                         display_name,
+                        email,
                         password_hash,
                         expires_at,
                         created_at,
@@ -2019,36 +2097,48 @@ def send_phone_otp(request: SendPhoneOTPRequest):
                         attempts
                     )
                     VALUES (
-                        %s, %s, %s,
+                        %s, %s, %s, %s,
                         NOW() + INTERVAL '5 minutes',
                         NOW(), NOW(), 1, 0
                     )
                     ON CONFLICT (phone_number)
                     DO UPDATE SET
+
                         display_name = EXCLUDED.display_name,
+
+                        email = EXCLUDED.email,
+
                         password_hash = EXCLUDED.password_hash,
+
                         expires_at = NOW() + INTERVAL '5 minutes',
+
                         send_count = CASE
                             WHEN pending_phone_signups.created_at
                                 < NOW() - INTERVAL '1 hour'
                             THEN 1
                             ELSE pending_phone_signups.send_count + 1
                         END,
+
                         created_at = CASE
                             WHEN pending_phone_signups.created_at
                                 < NOW() - INTERVAL '1 hour'
                             THEN NOW()
                             ELSE pending_phone_signups.created_at
                         END,
+
                         last_sent_at = NOW(),
+
                         attempts = 0
+
                 """, (
                     phone_number,
                     request.display_name.strip(),
+                    email,
                     password_hash.hash(request.password)
                 ))
 
     if account_error:
+
         raise HTTPException(
             status_code=account_error[0],
             detail=account_error[1]
@@ -2059,14 +2149,16 @@ def send_phone_otp(request: SendPhoneOTPRequest):
         "message": "Verification code sent."
     }
 
-
 # ==================================================
 # PHONE SIGNUP - VERIFY OTP
 # ==================================================
 
 @app.post("/auth/verify-otp")
 def verify_phone_otp(request: VerifyPhoneOTPRequest):
-    phone_number = normalize_ghana_phone_number(request.phone_number)
+
+    phone_number = normalize_ghana_phone_number(
+        request.phone_number
+    )
 
     if not request.code.isdigit() or len(request.code) != 6:
         raise HTTPException(
@@ -2076,8 +2168,11 @@ def verify_phone_otp(request: VerifyPhoneOTPRequest):
 
     account_error = None
     account_created = False
+    verification_email = None
+    verification_token = None
 
     with get_db_connection() as conn:
+
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
             (phone_number,)
@@ -2091,12 +2186,14 @@ def verify_phone_otp(request: VerifyPhoneOTPRequest):
         """, (phone_number,)).fetchone()
 
         if not pending:
+
             account_error = (
                 404,
                 "No pending signup found. Request a new code."
             )
 
         elif pending["expires_at"] <= datetime.now(timezone.utc):
+
             conn.execute("""
                 DELETE FROM pending_phone_signups
                 WHERE phone_number = %s
@@ -2108,19 +2205,36 @@ def verify_phone_otp(request: VerifyPhoneOTPRequest):
             )
 
         elif pending["attempts"] >= 5:
+
             account_error = (
                 429,
                 "Too many incorrect attempts. Request a new code."
             )
 
+        elif not pending["email"]:
+
+            account_error = (
+                400,
+                "Your pending signup has no email address. "
+                "Please start signup again."
+            )
+
         else:
+
+            email = pending["email"].strip().lower()
+
             existing_user = conn.execute("""
                 SELECT id
                 FROM users
                 WHERE phone_number = %s
-            """, (phone_number,)).fetchone()
+                   OR LOWER(email) = %s
+            """, (
+                phone_number,
+                email
+            )).fetchone()
 
             if existing_user:
+
                 conn.execute("""
                     DELETE FROM pending_phone_signups
                     WHERE phone_number = %s
@@ -2128,29 +2242,38 @@ def verify_phone_otp(request: VerifyPhoneOTPRequest):
 
                 account_error = (
                     409,
-                    "This phone number is already registered."
+                    "This phone number or email address is already registered."
                 )
 
             else:
+
                 try:
+
                     valid = verify_arkesel_otp(
                         phone_number,
                         request.code
                     )
+
                 except HTTPException as error:
+
                     account_error = (
                         error.status_code,
                         error.detail
                     )
+
                     valid = False
+
                 except Exception:
+
                     account_error = (
                         503,
                         "Verification service is temporarily unavailable."
                     )
+
                     valid = False
 
                 if not account_error and not valid:
+
                     conn.execute("""
                         UPDATE pending_phone_signups
                         SET attempts = attempts + 1
@@ -2163,6 +2286,14 @@ def verify_phone_otp(request: VerifyPhoneOTPRequest):
                     )
 
                 elif not account_error and valid:
+
+                    user_id = str(uuid.uuid4())
+
+                    verification_token = secrets.token_urlsafe(32)
+
+                    verification_email = email
+
+                    # Create account, but do not activate it yet.
                     conn.execute("""
                         INSERT INTO users (
                             id,
@@ -2172,14 +2303,33 @@ def verify_phone_otp(request: VerifyPhoneOTPRequest):
                             password_hash,
                             is_verified
                         )
-                        VALUES (%s, NULL, %s, %s, %s, TRUE)
+                        VALUES (%s, %s, %s, %s, %s, FALSE)
                     """, (
-                        str(uuid.uuid4()),
+                        user_id,
+                        email,
                         phone_number,
                         pending["display_name"],
                         pending["password_hash"]
                     ))
 
+                    # Store hashed email verification token.
+                    conn.execute("""
+                        INSERT INTO email_verification_tokens (
+                            user_id,
+                            token_hash,
+                            expires_at
+                        )
+                        VALUES (%s, %s, %s)
+                    """, (
+                        user_id,
+                        hash_token(verification_token),
+                        datetime.now(timezone.utc)
+                        + timedelta(
+                            minutes=EMAIL_VERIFICATION_MINUTES
+                        )
+                    ))
+
+                    # Remove pending signup.
                     conn.execute("""
                         DELETE FROM pending_phone_signups
                         WHERE phone_number = %s
@@ -2188,18 +2338,45 @@ def verify_phone_otp(request: VerifyPhoneOTPRequest):
                     account_created = True
 
     if account_error:
+
         raise HTTPException(
             status_code=account_error[0],
             detail=account_error[1]
         )
 
+    if account_created:
+
+        try:
+
+            send_verification_email(
+                verification_email,
+                verification_token
+            )
+
+        except Exception as error:
+
+            print(
+                "PHONE SIGNUP VERIFICATION EMAIL FAILED:",
+                type(error).__name__
+            )
+
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Your phone number was verified and your account "
+                    "was created, but the verification email could not "
+                    "be sent. Use the resend verification option."
+                )
+            )
+
     return {
         "success": account_created,
         "message": (
-            "Phone number verified. Your AURA account has been created."
+            "Phone number verified. Your account was created. "
+            "Check your email and click the verification link "
+            "before logging in."
         )
     }
-
 
 # ==================================================
 # RESEND VERIFICATION EMAIL
@@ -2337,6 +2514,12 @@ def login(request: LoginRequest):
     access_token = None
     refresh_token = None
 
+login_condition = (
+    "LOWER(email) = %s"
+    if has_email
+    else "phone_number = %s"
+)
+
     with get_db_connection() as conn:
         user = conn.execute(f"""
             SELECT
@@ -2353,7 +2536,7 @@ def login(request: LoginRequest):
                 restricted_at,
                 restriction_expires_at
             FROM users
-            WHERE {login_column} = %s
+          WHERE {login_condition}
             FOR UPDATE
         """, (login_value,)).fetchone()
 
