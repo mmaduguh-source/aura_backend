@@ -288,6 +288,7 @@ def get_account_restriction_details(user):
 # DATABASE
 # ==================================================
 
+
 def setup_database():
     with get_db_connection() as conn:
 
@@ -318,7 +319,7 @@ def setup_database():
             WHERE phone_number IS NOT NULL
         """)
 
-             conn.execute("""
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS pending_phone_signups (
                 phone_number TEXT PRIMARY KEY,
                 display_name TEXT NOT NULL,
@@ -335,34 +336,25 @@ def setup_database():
         conn.execute("""
             ALTER TABLE pending_phone_signups
             ADD COLUMN IF NOT EXISTS email TEXT
-        """) 
+        """)
 
-conn.execute("""
-    ALTER TABLE pending_phone_signups
-    ADD COLUMN IF NOT EXISTS email TEXT
-""")
+        conn.execute("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS account_status
+            TEXT NOT NULL DEFAULT 'active'
+        """)
 
-conn.execute("""
-    ALTER TABLE pending_phone_signups
-    ADD COLUMN IF NOT EXISTS email TEXT
-""")
+        conn.execute("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS restricted_features
+            JSONB NOT NULL DEFAULT '[]'::jsonb
+        """)
 
-conn.execute("""
-    ALTER TABLE users
-    ADD COLUMN IF NOT EXISTS account_status
-    TEXT NOT NULL DEFAULT 'active'
-""")
+        conn.execute("""
+            ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS restriction_reason TEXT
+        """)
 
-conn.execute("""
-    ALTER TABLE users
-    ADD COLUMN IF NOT EXISTS restricted_features
-    JSONB NOT NULL DEFAULT '[]'::jsonb
-""")
-
-conn.execute("""
-    ALTER TABLE users
-    ADD COLUMN IF NOT EXISTS restriction_reason TEXT
-""")
         conn.execute("""
             ALTER TABLE users
             ADD COLUMN IF NOT EXISTS restriction_message TEXT
@@ -583,6 +575,7 @@ conn.execute("""
 def startup():
     get_jwt_secret()
     setup_database()
+
 
 
 # ==================================================
