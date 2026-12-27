@@ -3167,6 +3167,7 @@ Return this exact JSON structure:
 
 
 
+
 # ==================================================
 # CHAT
 # ==================================================
@@ -3196,6 +3197,10 @@ def chat(
             status_code=400,
             detail="Enter a message or upload media."
         )
+
+    # ==============================================
+    # IMAGES
+    # ==============================================
 
     image_parts = []
     images_to_process = list(request.images)
@@ -3253,6 +3258,10 @@ def chat(
                 detail="Invalid image data."
             )
 
+    # ==============================================
+    # VIDEOS
+    # ==============================================
+
     if len(request.video_ids) > 2:
         raise HTTPException(
             status_code=400,
@@ -3291,6 +3300,10 @@ def chat(
                 )
             )
 
+    # ==============================================
+    # DEFAULT MEDIA QUESTIONS
+    # ==============================================
+
     if not question:
         if video_parts and image_parts:
             question = "Please analyse the uploaded images and videos."
@@ -3298,6 +3311,10 @@ def chat(
             question = "Please describe and analyse this video."
         else:
             question = "Please describe these images."
+
+    # ==============================================
+    # WEB SEARCH
+    # ==============================================
 
     question_lower = question.lower()
 
@@ -3346,9 +3363,17 @@ def chat(
         for item in search_results
     ]
 
+    # ==============================================
+    # USER CONTENT
+    # ==============================================
+
     user_parts = [types.Part.from_text(text=user_message)]
     user_parts.extend(image_parts)
     user_parts.extend(video_parts)
+
+    # ==============================================
+    # CONVERSATION HISTORY
+    # ==============================================
 
     with get_db_connection() as conn:
         rows = conn.execute("""
@@ -3407,9 +3432,13 @@ Return the response in this format:
 Your explanation goes here.
 
 [DIAGRAM]
-```mermaid
 graph TD
     A[First component] --> B[Second component]
+
+Do not wrap Mermaid syntax in Markdown code fences.
+Do not omit the diagram when explicitly requested.
+Keep diagrams concise and readable.
+
 When explaining an existing software project,
 distinguish implemented features from planned features.
 Never claim that a technology or component is implemented
@@ -3421,10 +3450,13 @@ unless the available project information confirms it.
 
             raw_answer = response.text or "I couldn't generate a response."
 
-                       diagram = None
+            # ==========================================
+            # DIAGRAM EXTRACTION
+            # ==========================================
+
+            diagram = None
             answer = raw_answer
 
-            # Detect the [DIAGRAM] marker
             diagram_marker = re.search(
                 r"\[DIAGRAM\]\s*(.*)$",
                 raw_answer,
@@ -3436,13 +3468,19 @@ unless the available project information confirms it.
 
                 # Remove optional Mermaid code fences
                 diagram = re.sub(
-                    r"^\s*```(?:mermaid)?\s*|\s*```\s*$",
+                    r"^\s*```(?:mermaid)?[ \t]*\n?",
                     "",
                     diagram,
                     flags=re.IGNORECASE
+                )
+
+                diagram = re.sub(
+                    r"\n?```[ \t]*\s*$",
+                    "",
+                    diagram
                 ).strip()
 
-                # Keep the explanation separate
+                # Extract explanation
                 answer = raw_answer[:diagram_marker.start()].strip()
 
                 answer = re.sub(
@@ -3456,7 +3494,7 @@ unless the available project information confirms it.
                     diagram = None
 
             else:
-                # Fallback: detect Mermaid code fences
+                # Fallback: detect fenced Mermaid
                 diagram_match = re.search(
                     r"```mermaid\s*(.*?)```",
                     raw_answer,
@@ -3472,7 +3510,7 @@ unless the available project information confirms it.
                     ).strip()
 
                 else:
-                    # Fallback: detect unfenced Mermaid syntax
+                    # Fallback: detect unfenced Mermaid
                     diagram_start = re.search(
                         r"(?m)^\s*(graph\s+(?:TD|TB|BT|RL|LR)|flowchart\s+(?:TD|TB|BT|RL|LR)|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|mindmap|timeline)\b",
                         raw_answer
@@ -3481,6 +3519,7 @@ unless the available project information confirms it.
                     if diagram_start:
                         diagram = raw_answer[diagram_start.start():].strip()
                         answer = raw_answer[:diagram_start.start()].strip()
+
             break
 
         except ServerError as error:
