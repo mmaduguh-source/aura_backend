@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import base64
 import binascii
@@ -3412,7 +3413,23 @@ When no diagram is needed, respond normally.
                 )
             )
 
-            answer = response.text or "I couldn't generate a response."
+raw_answer = response.text or "I couldn't generate a response."
+
+diagram = None
+answer = raw_answer
+
+diagram_match = re.search(
+    r"```mermaid\s*(.*?)```",
+    raw_answer,
+    re.DOTALL | re.IGNORECASE
+)
+
+if diagram_match:
+    diagram = diagram_match.group(1).strip()
+    answer = (
+        raw_answer[:diagram_match.start()]
+        + raw_answer[diagram_match.end():]
+    ).strip()
             break
 
         except ServerError as error:
@@ -3485,14 +3502,14 @@ When no diagram is needed, respond normally.
         )).fetchone()
 
         return {
-            "answer": answer,
-            "sources": sources,
-            "suggested_questions": suggested_questions,
-            "conversation_id": request.conversation_id,
-            "user_message_id": user_message_row["id"],
-            "assistant_message_id": assistant_message["id"]
-        }
-
+    "answer": answer,
+    "diagram": diagram,
+    "sources": sources,
+    "suggested_questions": suggested_questions,
+    "conversation_id": request.conversation_id,
+    "user_message_id": user_message_row["id"],
+    "assistant_message_id": assistant_message["id"]
+}
                 
         
 
