@@ -3421,32 +3421,66 @@ unless the available project information confirms it.
 
             raw_answer = response.text or "I couldn't generate a response."
 
-            diagram = None
+                       diagram = None
             answer = raw_answer
 
-            diagram_match = re.search(
-                r"```mermaid\s*(.*?)```",
+            # Detect the [DIAGRAM] marker
+            diagram_marker = re.search(
+                r"\[DIAGRAM\]\s*(.*)$",
                 raw_answer,
                 re.DOTALL | re.IGNORECASE
             )
 
-            if diagram_match:
-                diagram = diagram_match.group(1).strip()
-                answer = (
-                    raw_answer[:diagram_match.start()]
-                    + raw_answer[diagram_match.end():]
+            if diagram_marker:
+                diagram = diagram_marker.group(1).strip()
+
+                # Remove optional Mermaid code fences
+                diagram = re.sub(
+                    r"^\s*```(?:mermaid)?\s*|\s*```\s*$",
+                    "",
+                    diagram,
+                    flags=re.IGNORECASE
                 ).strip()
+
+                # Keep the explanation separate
+                answer = raw_answer[:diagram_marker.start()].strip()
+
+                answer = re.sub(
+                    r"^\[EXPLANATION\]\s*",
+                    "",
+                    answer,
+                    flags=re.IGNORECASE
+                ).strip()
+
+                if not diagram:
+                    diagram = None
+
             else:
-                diagram_start = re.search(
-                    r"(?m)^\s*(graph\s+(?:TD|TB|BT|RL|LR)|flowchart\s+(?:TD|TB|BT|RL|LR)|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|mindmap|timeline)\b",
-                    raw_answer
+                # Fallback: detect Mermaid code fences
+                diagram_match = re.search(
+                    r"```mermaid\s*(.*?)```",
+                    raw_answer,
+                    re.DOTALL | re.IGNORECASE
                 )
 
-                if diagram_start:
-                    diagram = raw_answer[diagram_start.start():].strip()
-                    answer = raw_answer[:diagram_start.start()].strip()
+                if diagram_match:
+                    diagram = diagram_match.group(1).strip()
 
+                    answer = (
+                        raw_answer[:diagram_match.start()]
+                        + raw_answer[diagram_match.end():]
+                    ).strip()
 
+                else:
+                    # Fallback: detect unfenced Mermaid syntax
+                    diagram_start = re.search(
+                        r"(?m)^\s*(graph\s+(?:TD|TB|BT|RL|LR)|flowchart\s+(?:TD|TB|BT|RL|LR)|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|mindmap|timeline)\b",
+                        raw_answer
+                    )
+
+                    if diagram_start:
+                        diagram = raw_answer[diagram_start.start():].strip()
+                        answer = raw_answer[:diagram_start.start()].strip()
             break
 
         except ServerError as error:
