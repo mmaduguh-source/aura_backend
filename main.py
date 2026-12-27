@@ -3378,7 +3378,7 @@ def chat(
         )
     )
 
-    for attempt in range(3):
+       for attempt in range(3):
         try:
             response = client.models.generate_content(
                 model=MODEL_NAME,
@@ -3413,23 +3413,24 @@ When no diagram is needed, respond normally.
                 )
             )
 
-raw_answer = response.text or "I couldn't generate a response."
+            raw_answer = response.text or "I couldn't generate a response."
 
-diagram = None
-answer = raw_answer
+            diagram = None
+            answer = raw_answer
 
-diagram_match = re.search(
-    r"```mermaid\s*(.*?)```",
-    raw_answer,
-    re.DOTALL | re.IGNORECASE
-)
+            diagram_match = re.search(
+                r"```mermaid\s*(.*?)```",
+                raw_answer,
+                re.DOTALL | re.IGNORECASE
+            )
 
-if diagram_match:
-    diagram = diagram_match.group(1).strip()
-    answer = (
-        raw_answer[:diagram_match.start()]
-        + raw_answer[diagram_match.end():]
-    ).strip()
+            if diagram_match:
+                diagram = diagram_match.group(1).strip()
+                answer = (
+                    raw_answer[:diagram_match.start()]
+                    + raw_answer[diagram_match.end():]
+                ).strip()
+
             break
 
         except ServerError as error:
@@ -3445,6 +3446,7 @@ if diagram_match:
                     detail="Gemini is experiencing high demand."
                 )
 
+            time.sleep(2 ** (attempt + 1))
             time.sleep(2 ** (attempt + 1))
 
     suggested_questions = generate_follow_up_questions(
