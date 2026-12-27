@@ -3393,27 +3393,23 @@ def chat(
 
 VISUAL DIAGRAM INSTRUCTIONS:
 
-You may include a diagram when it would make your
-explanation significantly easier to understand.
+When the user explicitly requests a diagram, you MUST generate one.
 
-Use diagrams selectively. Do not create one for every response.
+For explanations involving architecture, systems, workflows,
+organisational structures, processes, or technical concepts,
+include a diagram when it improves understanding.
 
-Suitable situations include:
-- Business structures and organisational charts.
-- Software and system architecture.
-- Technical explanations.
-- Processes and workflows.
-- Science and educational explanations.
-- Timelines and decision trees.
+Use valid Mermaid syntax.
 
-When a diagram would help, append one Mermaid diagram
-at the end of your response.
+Return the response in this format:
 
-Choose the appropriate Mermaid diagram type.
-Keep diagrams concise, readable and valid.
-Do not create a diagram when it adds no meaningful value.
-When no diagram is needed, respond normally.
+[EXPLANATION]
+Your explanation goes here.
 
+[DIAGRAM]
+```mermaid
+graph TD
+    A[First component] --> B[Second component]
 When explaining an existing software project,
 distinguish implemented features from planned features.
 Never claim that a technology or component is implemented
