@@ -3166,6 +3166,7 @@ Return this exact JSON structure:
         return []
 
 
+
 # ==================================================
 # CHAT
 # ==================================================
@@ -3357,7 +3358,7 @@ def chat(
             AND conversation_id = %s
             ORDER BY id DESC
             LIMIT 10
-               """, (
+        """, (
             user_id,
             request.conversation_id
         )).fetchall()
@@ -3378,7 +3379,11 @@ def chat(
         )
     )
 
-       for attempt in range(3):
+    # ==============================================
+    # GEMINI RESPONSE
+    # ==============================================
+
+    for attempt in range(3):
         try:
             response = client.models.generate_content(
                 model=MODEL_NAME,
@@ -3388,8 +3393,8 @@ def chat(
 
 VISUAL DIAGRAM INSTRUCTIONS:
 
-You may include a diagram when it would make your explanation
-significantly easier to understand.
+You may include a diagram when it would make your
+explanation significantly easier to understand.
 
 Use diagrams selectively. Do not create one for every response.
 
@@ -3408,6 +3413,11 @@ Choose the appropriate Mermaid diagram type.
 Keep diagrams concise, readable and valid.
 Do not create a diagram when it adds no meaningful value.
 When no diagram is needed, respond normally.
+
+When explaining an existing software project,
+distinguish implemented features from planned features.
+Never claim that a technology or component is implemented
+unless the available project information confirms it.
 """,
                     max_output_tokens=1600
                 )
@@ -3426,6 +3436,7 @@ When no diagram is needed, respond normally.
 
             if diagram_match:
                 diagram = diagram_match.group(1).strip()
+
                 answer = (
                     raw_answer[:diagram_match.start()]
                     + raw_answer[diagram_match.end():]
@@ -3447,12 +3458,19 @@ When no diagram is needed, respond normally.
                 )
 
             time.sleep(2 ** (attempt + 1))
-            time.sleep(2 ** (attempt + 1))
+
+    # ==============================================
+    # SUGGESTED QUESTIONS
+    # ==============================================
 
     suggested_questions = generate_follow_up_questions(
         conversation_contents,
         answer
     )
+
+    # ==============================================
+    # SAVE CONVERSATION
+    # ==============================================
 
     with get_db_connection() as conn:
         conn.execute("""
@@ -3504,16 +3522,14 @@ When no diagram is needed, respond normally.
         )).fetchone()
 
         return {
-    "answer": answer,
-    "diagram": diagram,
-    "sources": sources,
-    "suggested_questions": suggested_questions,
-    "conversation_id": request.conversation_id,
-    "user_message_id": user_message_row["id"],
-    "assistant_message_id": assistant_message["id"]
-}
-                
-        
+            "answer": answer,
+            "diagram": diagram,
+            "sources": sources,
+            "suggested_questions": suggested_questions,
+            "conversation_id": request.conversation_id,
+            "user_message_id": user_message_row["id"],
+            "assistant_message_id": assistant_message["id"]
+        }
 
 
 # ==================================================
