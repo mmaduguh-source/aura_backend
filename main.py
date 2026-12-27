@@ -3356,7 +3356,7 @@ def chat(
             AND conversation_id = %s
             ORDER BY id DESC
             LIMIT 10
-        """, (
+               """, (
             user_id,
             request.conversation_id
         )).fetchall()
@@ -3376,7 +3376,8 @@ def chat(
             parts=user_parts
         )
     )
-       for attempt in range(3):
+
+    for attempt in range(3):
         try:
             response = client.models.generate_content(
                 model=MODEL_NAME,
