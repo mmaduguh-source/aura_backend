@@ -3376,7 +3376,7 @@ def chat(
             parts=user_parts
         )
     )
-    for attempt in range(3):
+       for attempt in range(3):
         try:
             response = client.models.generate_content(
                 model=MODEL_NAME,
@@ -3493,20 +3493,7 @@ When no diagram is needed, respond normally.
         }
 
                 
-        except ServerError as error:
-            if (
-                "503" not in str(error)
-                and "UNAVAILABLE" not in str(error)
-            ):
-                raise
-
-            if attempt == 2:
-                raise HTTPException(
-                    status_code=503,
-                    detail="Gemini is experiencing high demand."
-                )
-
-            time.sleep(2 ** (attempt + 1))
+        
 
 
 # ==================================================
