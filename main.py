@@ -3376,7 +3376,6 @@ def chat(
             parts=user_parts
         )
     )
-
     for attempt in range(3):
         try:
             response = client.models.generate_content(
@@ -3408,83 +3407,90 @@ Keep diagrams concise, readable and valid.
 Do not create a diagram when it adds no meaningful value.
 When no diagram is needed, respond normally.
 """,
-                max_output_tokens=1600
+                    max_output_tokens=1600
+                )
             )
-        )
 
-        answer = response.text or "I couldn't generate a response."
+            answer = response.text or "I couldn't generate a response."
+            break
 
-        suggested_questions = generate_follow_up_questions(
-            conversation_contents,
-            answer
-        )
+        except ServerError as error:
+            if (
+                "503" not in str(error)
+                and "UNAVAILABLE" not in str(error)
+            ):
+                raise
 
-        break
+            if attempt == 2:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Gemini is experiencing high demand."
+                )
 
-    except Exception as e:
-        if attempt == 2:
-            raise e            suggested_questions = generate_follow_up_questions(
-    conversation_contents,
-    answer
-)
+            time.sleep(2 ** (attempt + 1))
 
-            with get_db_connection() as conn:
-                conn.execute("""
-                    INSERT INTO conversations (
-                        user_id, conversation_id, title
-                    )
-                    VALUES (%s, %s, %s)
-                    ON CONFLICT (user_id, conversation_id)
-                    DO UPDATE SET updated_at = CURRENT_TIMESTAMP
-                """, (
-                    user_id,
-                    request.conversation_id,
-                    question[:80]
-                ))
+    suggested_questions = generate_follow_up_questions(
+        conversation_contents,
+        answer
+    )
 
-                saved_question = question
+    with get_db_connection() as conn:
+        conn.execute("""
+            INSERT INTO conversations (
+                user_id, conversation_id, title
+            )
+            VALUES (%s, %s, %s)
+            ON CONFLICT (user_id, conversation_id)
+            DO UPDATE SET updated_at = CURRENT_TIMESTAMP
+        """, (
+            user_id,
+            request.conversation_id,
+            question[:80]
+        ))
 
-                if image_parts:
-                    saved_question += "\n[Image attached]"
+        saved_question = question
 
-                if video_parts:
-                    saved_question += "\n[Video attached]"
+        if image_parts:
+            saved_question += "\n[Image attached]"
 
-                user_message_row = conn.execute("""
-                    INSERT INTO chat_messages (
-                        user_id, conversation_id, role, content
-                    )
-                    VALUES (%s, %s, %s, %s)
-                    RETURNING id
-                """, (
-                    user_id,
-                    request.conversation_id,
-                    "user",
-                    saved_question
-                )).fetchone()
+        if video_parts:
+            saved_question += "\n[Video attached]"
 
-                assistant_message = conn.execute("""
-                    INSERT INTO chat_messages (
-                        user_id, conversation_id, role, content, sources
-                    )
-                    VALUES (%s, %s, %s, %s, %s::jsonb)
-                    RETURNING id
-                """, (
-                    user_id,
-                    request.conversation_id,
-                    "model",
-                    answer,
-                    json.dumps(sources)
-                )).fetchone()
+        user_message_row = conn.execute("""
+            INSERT INTO chat_messages (
+                user_id, conversation_id, role, content
+            )
+            VALUES (%s, %s, %s, %s)
+            RETURNING id
+        """, (
+            user_id,
+            request.conversation_id,
+            "user",
+            saved_question
+        )).fetchone()
 
-                return {
-                    "answer": answer,
-                    "sources": sources,
-                    "suggested_questions": suggested_questions,
-                    "conversation_id": request.conversation_id,
-                    "user_message_id": user_message_row["id"],
-                    "assistant_message_id": assistant_message["id"]
-                }
+        assistant_message = conn.execute("""
+            INSERT INTO chat_messages (
+                user_id, conversation_id, role, content, sources
+            )
+            VALUES (%s, %s, %s, %s, %s::jsonb)
+            RETURNING id
+        """, (
+            user_id,
+            request.conversation_id,
+            "model",
+            answer,
+            json.dumps(sources)
+        )).fetchone()
+
+        return {
+            "answer": answer,
+            "sources": sources,
+            "suggested_questions": suggested_questions,
+            "conversation_id": request.conversation_id,
+            "user_message_id": user_message_row["id"],
+            "assistant_message_id": assistant_message["id"]
+        }
 
                 
         except ServerError as error:
