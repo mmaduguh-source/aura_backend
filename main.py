@@ -3447,8 +3447,7 @@ unless the available project information confirms it.
                     max_output_tokens=1600
                 )
             )
-
-                                   raw_answer = response.text or "I couldn't generate a response."
+            raw_answer = response.text or "I couldn't generate a response."
             print("AURA RAW GEMINI RESPONSE:", repr(raw_answer))
             print("AURA DIAGRAM MARKER FOUND:", "[DIAGRAM]" in raw_answer)
 
