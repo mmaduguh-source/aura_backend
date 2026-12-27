@@ -3377,20 +3377,13 @@ def chat(
         )
     )
 
-
-
-
-
-
-
-
     for attempt in range(3):
         try:
             response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=conversation_contents,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT + """
+                model=MODEL_NAME,
+                contents=conversation_contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT + """
 
 VISUAL DIAGRAM INSTRUCTIONS:
 
