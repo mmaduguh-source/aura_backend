@@ -3436,11 +3436,20 @@ unless the available project information confirms it.
 
             if diagram_match:
                 diagram = diagram_match.group(1).strip()
-
                 answer = (
                     raw_answer[:diagram_match.start()]
                     + raw_answer[diagram_match.end():]
                 ).strip()
+            else:
+                diagram_start = re.search(
+                    r"(?m)^\s*(graph\s+(?:TD|TB|BT|RL|LR)|flowchart\s+(?:TD|TB|BT|RL|LR)|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|mindmap|timeline)\b",
+                    raw_answer
+                )
+
+                if diagram_start:
+                    diagram = raw_answer[diagram_start.start():].strip()
+                    answer = raw_answer[:diagram_start.start()].strip()
+
 
             break
 
