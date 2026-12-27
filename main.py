@@ -3403,11 +3403,17 @@ Suitable situations include:
 When a diagram would help, append one Mermaid diagram
 at the end of your response using this exact format:
 
-```mermaid
+MERMAID EXAMPLE:
 flowchart TD
     A[First step] --> B[Second step]
-            )
 
+Choose the appropriate Mermaid diagram type.
+Keep diagrams concise, readable and valid.
+Do not create a diagram when it adds no meaningful value.
+When no diagram is needed, respond normally.
+""",
+    max_output_tokens=1600
+)
             answer = response.text or "I couldn't generate a response."
             suggested_questions = generate_follow_up_questions(
     conversation_contents,
