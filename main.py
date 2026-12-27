@@ -3382,10 +3382,30 @@ def chat(
             response = client.models.generate_content(
                 model=MODEL_NAME,
                 contents=conversation_contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    max_output_tokens=1000
-                )
+               config=types.GenerateContentConfig(
+    system_instruction=SYSTEM_PROMPT + """
+
+VISUAL DIAGRAM INSTRUCTIONS:
+
+You may include a diagram when it would make your explanation
+significantly easier to understand.
+
+Use diagrams selectively. Do not create one for every response.
+
+Suitable situations include:
+- Business structures and organisational charts.
+- Software and system architecture.
+- Technical explanations.
+- Processes and workflows.
+- Science and educational explanations.
+- Timelines and decision trees.
+
+When a diagram would help, append one Mermaid diagram
+at the end of your response using this exact format:
+
+```mermaid
+flowchart TD
+    A[First step] --> B[Second step]
             )
 
             answer = response.text or "I couldn't generate a response."
