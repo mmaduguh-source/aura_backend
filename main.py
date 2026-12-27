@@ -3377,13 +3377,13 @@ def chat(
         )
     )
 
-    for attempt in range(3):
-        try:
-            response = client.models.generate_content(
-                model=MODEL_NAME,
-                contents=conversation_contents,
-               config=types.GenerateContentConfig(
-    system_instruction=SYSTEM_PROMPT + """
+   for attempt in range(3):
+    try:
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=conversation_contents,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT + """
 
 VISUAL DIAGRAM INSTRUCTIONS:
 
@@ -3401,21 +3401,29 @@ Suitable situations include:
 - Timelines and decision trees.
 
 When a diagram would help, append one Mermaid diagram
-at the end of your response using this exact format:
-
-MERMAID EXAMPLE:
-flowchart TD
-    A[First step] --> B[Second step]
+at the end of your response.
 
 Choose the appropriate Mermaid diagram type.
 Keep diagrams concise, readable and valid.
 Do not create a diagram when it adds no meaningful value.
 When no diagram is needed, respond normally.
 """,
-    max_output_tokens=1600
-)
-            answer = response.text or "I couldn't generate a response."
-            suggested_questions = generate_follow_up_questions(
+                max_output_tokens=1600
+            )
+        )
+
+        answer = response.text or "I couldn't generate a response."
+
+        suggested_questions = generate_follow_up_questions(
+            conversation_contents,
+            answer
+        )
+
+        break
+
+    except Exception as e:
+        if attempt == 2:
+            raise e            suggested_questions = generate_follow_up_questions(
     conversation_contents,
     answer
 )
